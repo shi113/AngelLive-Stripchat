@@ -8,6 +8,11 @@
   var AUTO_QN = 10000;
   var FALLBACK_QN_BASE = 9000;
   var PROXY_PROBE_TIMEOUT_MS = 2500;
+  var SEGMENT_PROBE_TIMEOUT_MS = 1200;
+  var SEGMENT_PROBE_BYTES = 32768;
+  var SLOW_PLAYLIST_MS = 1000;
+  var BANDWIDTH_SAFETY_RATIO = 0.65;
+  var CONSERVATIVE_KBPS = 2000;
   var UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
   var HLS_HOSTS = ["doppiocdn.com", "doppiocdn.net", "doppiocdn.org"];
   // 0.3.2: 播放改走作者的解析代理（liveparse.carsonn.works），由代理解密
@@ -317,10 +322,12 @@
     return null;
   }
 
-  function probePlaylist(url) {
+  function inspectPlaylist(url) {
+    var started = Date.now();
     return requestText(url, PROXY_PROBE_TIMEOUT_MS).then(function (body) {
-      return isHlsPlaylist(body);
-    }).catch(function () { return false; });
+      if (!isHlsPlaylist(body)) return null;
+      return { body: body, elapsedMs: Math.max(1, Date.now() - started) };
+    }).catch(function () { return null; });
   }
 
   // 先探测最高档；命中时只发一个请求。最高档失败后再并发探测其余档位，
@@ -335,13 +342,124 @@
       unique.push(candidate);
     }
     if (!unique.length) return null;
-    if (await probePlaylist(unique[0].url)) return unique[0];
+    var first = await inspectPlaylist(unique[0].url);
+    if (first) return { quality: unique[0], body: first.body, elapsedMs: first.elapsedMs };
     var rest = unique.slice(1);
-    var probes = rest.map(function (item) { return probePlaylist(item.url); });
+    var probes = rest.map(function (item) { return inspectPlaylist(item.url); });
     for (var i = 0; i < probes.length; i++) {
-      if (await probes[i]) return rest[i];
+      var probe = await probes[i];
+      if (probe) return { quality: rest[i], body: probe.body, elapsedMs: probe.elapsedMs };
     }
     return null;
+  }
+
+  function firstMediaSegment(playlistText, playlistUrl) {
+    if (!playlistText) return "";
+    var lines = text(playlistText).replace(/^\uFEFF/, "").split(/\r?\n/);
+    var expectSegment = false;
+    for (var i = 0; i < lines.length; i++) {
+      var line = text(lines[i]).trim();
+      if (!line) continue;
+      if (line.indexOf("#EXTINF:") === 0) { expectSegment = true; continue; }
+      if (line.charAt(0) === "#") continue;
+      if (expectSegment) return resolvePlaylistUrl(playlistUrl, line);
+    }
+    return "";
+  }
+
+  function base64ByteLength(value) {
+    if (typeof value !== "string" || !value.length) return 0;
+    var padding = 0;
+    if (value.charAt(value.length - 1) === "=") padding++;
+    if (value.length > 1 && value.charAt(value.length - 2) === "=") padding++;
+    return Math.floor(value.length * 3 / 4) - padding;
+  }
+
+  // 只拉取首个分片的 32KB，用实际耗时估算可持续吞吐；
+  // 用 Range 限制探测流量，避免为了测速把整段视频先下载一遍。
+  async function requestSegmentSample(url) {
+    var started = Date.now();
+    var response = await Host.http.request({
+      url: url,
+      method: "GET",
+      timeoutMs: SEGMENT_PROBE_TIMEOUT_MS,
+      successCacheTTLms: 0,
+      failureCacheTTLms: 0,
+      headers: {
+        "Accept": "*/*",
+        "Accept-Encoding": "identity",
+        "Range": "bytes=0-" + (SEGMENT_PROBE_BYTES - 1),
+        "Referer": REFERER,
+        "Origin": "https://stripchat.com",
+        "User-Agent": UA
+      }
+    });
+    var status = Number(response && response.status || 0);
+    if (status !== 200 && status !== 206) return null;
+    var bytes = 0;
+    if (response && typeof response.bodyBase64 === "string") {
+      bytes = base64ByteLength(response.bodyBase64);
+    }
+    if (!bytes && response && typeof response.bodyText === "string") {
+      bytes = response.bodyText.length;
+    }
+    if (bytes < 1024) return null;
+    var elapsed = Math.max(1, Date.now() - started);
+    return { bytes: bytes, elapsedMs: elapsed, kbps: bytes * 8 / elapsed };
+  }
+
+  async function measurePlaybackThroughput(selected) {
+    var segmentUrl = firstMediaSegment(selected.body, selected.quality.url);
+    if (!segmentUrl) return null;
+    var started = Date.now();
+    try {
+      var sample = await requestSegmentSample(segmentUrl);
+      if (sample) return sample;
+      return { elapsedMs: Math.max(1, Date.now() - started) };
+    } catch (e) {
+      return { elapsedMs: Math.max(1, Date.now() - started) };
+    }
+  }
+
+  function effectiveQn(quality) {
+    var qn = Number(quality && quality.qn) || 0;
+    if (qn > 0) return qn;
+    var match = text(quality && quality.title).match(/(\d{3,4})p/i);
+    return match ? Number(match[1]) : 0;
+  }
+
+  // 代理只返回 qn/title，没有标准 BANDWIDTH，这里用保守的档位码率估算。
+  function estimateBitrateKbps(quality) {
+    var qn = effectiveQn(quality);
+    if (qn >= 1440) return 8000;
+    if (qn >= 1080) return 5000;
+    if (qn >= 720) return 3000;
+    if (qn >= 540) return 2200;
+    if (qn >= 480) return 1800;
+    if (qn >= 360) return 1200;
+    if (qn >= 240) return 800;
+    return 2500;
+  }
+
+  function shouldMeasurePlayback(quality) {
+    var qn = effectiveQn(quality);
+    return qn >= 720 || qn === 0;
+  }
+
+  // 预留 35% 波动余量，选满足估算码率的最高档；全都超预算时退回最低档。
+  function chooseSustainableQuality(qualities, startIndex, measurement) {
+    var budget = measurement.kbps * BANDWIDTH_SAFETY_RATIO;
+    for (var i = startIndex; i < qualities.length; i++) {
+      if (estimateBitrateKbps(qualities[i]) <= budget) return qualities[i];
+    }
+    return qualities[qualities.length - 1];
+  }
+
+  function chooseConservativeQuality(qualities, startIndex) {
+    for (var i = startIndex; i < qualities.length; i++) {
+      if (estimateBitrateKbps(qualities[i]) <= CONSERVATIVE_KBPS) return qualities[i];
+    }
+    return qualities[qualities.length - 1];
   }
 
   async function getCategories() {
@@ -554,15 +672,30 @@
       : await fetchProxyQualities(username);
 
     if (proxyQualities.length) {
-      // 默认档不能只看 qn：先探测最高档，必要时再并发确认其余档位。
-      // 最高档不可达时自动落到下一档，而不是让播放器对着死地址等待。
-      var bestProxy = await selectReachableQuality(proxyQualities);
-      if (bestProxy) {
+      // 默认档不能只看 qn：先探测最高档，再用首片测速选择可持续码率。
+      var selected = await selectReachableQuality(proxyQualities);
+      if (selected) {
+        var bestProxy = selected.quality;
         var bestIndex = proxyQualities.indexOf(bestProxy);
+        var playQuality = bestProxy;
+        if (shouldMeasurePlayback(bestProxy)) {
+          if (selected.elapsedMs >= SLOW_PLAYLIST_MS) {
+            // 清单本身已经慢，直接降档，避免再等一次测速。
+            playQuality = chooseConservativeQuality(proxyQualities, bestIndex);
+          } else {
+            var measurement = await measurePlaybackThroughput(selected);
+            if (measurement && measurement.kbps) {
+              playQuality = chooseSustainableQuality(proxyQualities, bestIndex, measurement);
+            } else if (measurement && measurement.elapsedMs >= SEGMENT_PROBE_TIMEOUT_MS * 0.8) {
+              // 测速请求接近超时，按慢网处理；快速失败（如不支持 Range）则维持最高档。
+              playQuality = chooseConservativeQuality(proxyQualities, bestIndex);
+            }
+          }
+        }
         var qualities = [];
-        // 0.3.3: 自动档直接走可达的最高清晰度代理清单，不再经过 master
+        // 0.3.3: 自动档直接走可达的代理清单，不再经过 master
         // （master 多一跳，直播分片 2 秒一滑，播放器拿到第一片时已过期，卡在「正在连接」）
-        qualities.push(makeQuality(fetched.id, "自动", AUTO_QN, bestProxy.url, headers, "proxy", "auto"));
+        qualities.push(makeQuality(fetched.id, "自动", AUTO_QN, playQuality.url, headers, "proxy", "auto"));
         // 只保留首个可达档位及其后的档位，避免把已确认失效的更高档继续展示。
         for (var p = bestIndex; p < proxyQualities.length; p++) {
           var pq = proxyQualities[p];
@@ -684,8 +817,8 @@
     var candidates = orderRefreshCandidates(available, context, quality);
     // 刷新本身就是失败恢复路径：确认候选清单可达后再交给播放器，
     // 避免把同一个已失效地址反复返回给它。
-    var reachable = await selectReachableQuality(candidates);
-    return reachable || candidates[0] || available[0];
+    var selected = await selectReachableQuality(candidates);
+    return selected ? selected.quality : (candidates[0] || available[0]);
   }
 
   globalThis.LiveParsePlugin = {
