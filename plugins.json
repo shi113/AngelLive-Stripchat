@@ -1,9 +1,14 @@
 {
   "apiVersion": 1,
-  "generatedAt": "2026-12-02T18:38:36Z",
+  "generatedAt": "2026-12-02T19:16:51Z",
   "plugins": [
     {
       "changelog": [
+        "默认线路先探测最高档，不可达时并发探测其余档位并自动降级，避免把死地址交给播放器。",
+        "调用方提供用户名时，代理清晰度与主播 cam 请求并行，减少起播等待。",
+        "代理清单全部不可达时自动回退直连 HLS；直连 auto/standard 线路一次性并发探测，失败路径不再串行等待。",
+        "refreshPlayback 刷新时验证候选清单可达性，优先保持原线路/清晰度，失效时返回可播放的备用档位。",
+        "加强 HLS 清单校验，避免把仅含 #EXTM3U 的错误响应当成可播放地址。",
         "修复封面/头像协议相对地址（//）与非法分页参数（offset=NaN）导致的加载问题。",
         "增强直播状态兼容：支持 1、\"1\" 与大小写不同的状态值，并兼容 data 数组形式的列表响应。",
         "代理清晰度接口兼容 qualities 字段，移除冗余的最高清晰度扫描，并清理未使用代码。",
@@ -24,12 +29,12 @@
       "platformDescription": "浏览公开主播、搜索、查看详情，并尝试 HLS 播放。",
       "platformName": "Stripchat",
       "pluginId": "community.stripchat",
-      "sha256": "118b53c8840743fc2baf4d63d06ddd5abd7212b8c792b3c426fb58a327ac119f",
-      "version": "0.4.2",
-      "zipURL": "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.2.zip",
+      "sha256": "1a6d027e2047f26640f12cd25e7d67b78d1227b96df5485b82785286ff5ce93e",
+      "version": "0.4.3",
+      "zipURL": "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.3.zip",
       "zipURLs": [
-        "https://ghfast.top/https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.2.zip",
-        "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.2.zip"
+        "https://ghfast.top/https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.3.zip",
+        "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.3.zip"
       ]
     }
   ]

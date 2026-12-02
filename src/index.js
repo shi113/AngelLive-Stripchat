@@ -7,6 +7,7 @@
   var PAGE_SIZE = 40;
   var AUTO_QN = 10000;
   var FALLBACK_QN_BASE = 9000;
+  var PROXY_PROBE_TIMEOUT_MS = 2500;
   var UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
   var HLS_HOSTS = ["doppiocdn.com", "doppiocdn.net", "doppiocdn.org"];
   // 0.3.2: 播放改走作者的解析代理（liveparse.carsonn.works），由代理解密
@@ -78,11 +79,11 @@
     catch (e) { throw new Error("Stripchat API 返回格式无法识别"); }
   }
 
-  async function requestText(url) {
+  async function requestText(url, timeoutMs) {
     var response = await Host.http.request({
       url: url,
       method: "GET",
-      timeoutMs: 4500,
+      timeoutMs: timeoutMs || 4500,
       successCacheTTLms: 0,
       failureCacheTTLms: 500,
       headers: {
@@ -233,9 +234,12 @@
     return (slash >= 0 ? base.slice(0, slash + 1) : base + "/") + child;
   }
 
-  function isMasterPlaylist(body) {
+  function isHlsPlaylist(body) {
     if (typeof body !== "string") return false;
-    return body.replace(/^\uFEFF/, "").trim().indexOf("#EXTM3U") === 0;
+    var value = body.replace(/^\uFEFF/, "").trim();
+    if (value.indexOf("#EXTM3U") !== 0) return false;
+    // 只有 #EXTM3U 还不够，至少要有一个清单标签，避免把错误页当成可播放地址。
+    return /#EXT-X-STREAM-INF:|#EXTINF:|#EXT-X-TARGETDURATION:|#EXT-X-MEDIA-SEQUENCE:/.test(value);
   }
 
   function parseMasterQualities(masterText, masterUrl) {
@@ -301,7 +305,7 @@
       return {
         index: index,
         promise: requestText(url).then(function (body) {
-          return { index: index, value: isMasterPlaylist(body) ? { url: url, body: body } : null };
+          return { index: index, value: isHlsPlaylist(body) ? { url: url, body: body } : null };
         }).catch(function () { return { index: index, value: null }; })
       };
     });
@@ -309,6 +313,33 @@
       var settled = await Promise.race(pending.map(function (item) { return item.promise; }));
       if (settled.value) return settled.value;
       pending = pending.filter(function (item) { return item.index !== settled.index; });
+    }
+    return null;
+  }
+
+  function probePlaylist(url) {
+    return requestText(url, PROXY_PROBE_TIMEOUT_MS).then(function (body) {
+      return isHlsPlaylist(body);
+    }).catch(function () { return false; });
+  }
+
+  // 先探测最高档；命中时只发一个请求。最高档失败后再并发探测其余档位，
+  // 既减少正常起播的无效请求，也避免逐档串行等待超时。
+  async function selectReachableQuality(qualities) {
+    var unique = [];
+    var seen = Object.create(null);
+    for (var u = 0; u < qualities.length; u++) {
+      var candidate = qualities[u];
+      if (!candidate || !candidate.url || seen[candidate.url]) continue;
+      seen[candidate.url] = true;
+      unique.push(candidate);
+    }
+    if (!unique.length) return null;
+    if (await probePlaylist(unique[0].url)) return unique[0];
+    var rest = unique.slice(1);
+    var probes = rest.map(function (item) { return probePlaylist(item.url); });
+    for (var i = 0; i < probes.length; i++) {
+      if (await probes[i]) return rest[i];
     }
     return null;
   }
@@ -487,6 +518,14 @@
     var idOrName = payload.roomId || payload.userId || payload.userName || payload.username || "";
     if (!idOrName) Host.raise("UPSTREAM", "缺少主播标识");
 
+    // 调用方已提供用户名时，代理清晰度与 cam 请求并行，少等一次网络往返。
+    var hintedName = text(payload.userName || payload.username || "").trim();
+    if (!hintedName) {
+      var rawId = text(idOrName).trim();
+      if (rawId && !/^\d+$/.test(rawId)) hintedName = rawId;
+    }
+    var proxyTask = hintedName ? fetchProxyQualities(hintedName) : null;
+
     var fetched = await fetchCam(idOrName);
     var cam = (fetched.data && fetched.data.cam) || {};
     var user = extractUser(fetched.data);
@@ -510,37 +549,45 @@
 
     // 0.3.2: 优先走代理播放 —— 代理已解密 Mouflon，返回带签名的干净清单
     var username = text(first(user, ["username"], "")) || idOrName;
-    var proxyQualities = await fetchProxyQualities(username);
+    var proxyQualities = proxyTask && hintedName.toLowerCase() === username.toLowerCase()
+      ? await proxyTask
+      : await fetchProxyQualities(username);
+
     if (proxyQualities.length) {
-      var qualities = [];
-      // 0.3.3: 自动档直接走最高清晰度的代理清单地址，不再经过 master
-      // （master 多一跳，直播分片 2 秒一滑，播放器拿到第一片时已过期，卡在「正在连接」）
-      // fetchProxyQualities 已按 qn 降序排列，首项即最高清晰度。
-      var bestProxy = proxyQualities[0];
-      qualities.push(makeQuality(fetched.id, "自动", AUTO_QN, bestProxy.url, headers, "proxy", "auto"));
-      for (var p = 0; p < proxyQualities.length; p++) {
-        var pq = proxyQualities[p];
-        qualities.push(makeQuality(
-          fetched.id,
-          pq.title || (pq.qn ? pq.qn + "p" : "清晰度"),
-          pq.qn || (FALLBACK_QN_BASE - p),
-          pq.url,
-          headers,
-          "proxy",
-          "qn:" + text(pq.qn || (FALLBACK_QN_BASE - p))
-        ));
+      // 默认档不能只看 qn：先探测最高档，必要时再并发确认其余档位。
+      // 最高档不可达时自动落到下一档，而不是让播放器对着死地址等待。
+      var bestProxy = await selectReachableQuality(proxyQualities);
+      if (bestProxy) {
+        var bestIndex = proxyQualities.indexOf(bestProxy);
+        var qualities = [];
+        // 0.3.3: 自动档直接走可达的最高清晰度代理清单，不再经过 master
+        // （master 多一跳，直播分片 2 秒一滑，播放器拿到第一片时已过期，卡在「正在连接」）
+        qualities.push(makeQuality(fetched.id, "自动", AUTO_QN, bestProxy.url, headers, "proxy", "auto"));
+        // 只保留首个可达档位及其后的档位，避免把已确认失效的更高档继续展示。
+        for (var p = bestIndex; p < proxyQualities.length; p++) {
+          var pq = proxyQualities[p];
+          qualities.push(makeQuality(
+            fetched.id,
+            pq.title || (pq.qn ? pq.qn + "p" : "清晰度"),
+            pq.qn || (FALLBACK_QN_BASE - p),
+            pq.url,
+            headers,
+            "proxy",
+            "qn:" + text(pq.qn || (FALLBACK_QN_BASE - p))
+          ));
+        }
+        return [{
+          cdn: "proxy",
+          displayName: "Stripchat",
+          qualitys: qualities
+        }];
       }
-      return [{
-        cdn: "proxy",
-        displayName: "Stripchat",
-        qualitys: qualities
-      }];
     }
 
-    // 代理无可用清晰度时，回退 0.3.1 直连 HLS 逻辑
+    // 代理无可用清晰度或清单全部不可达时，回退直连 HLS。
+    // auto 与 standard 一次性并发探测，失败路径不再串行等待两组超时。
     var masterGroups = buildMasterUrls(streamName);
-    var foundMaster = await findFirstValidMaster(masterGroups.auto);
-    if (!foundMaster) foundMaster = await findFirstValidMaster(masterGroups.standard);
+    var foundMaster = await findFirstValidMaster(masterGroups.auto.concat(masterGroups.standard));
     var masterUrl = foundMaster ? foundMaster.url : masterGroups.auto[0];
     var masterText = foundMaster ? foundMaster.body : "";
 
@@ -587,6 +634,36 @@
     }
   }
 
+  // 按用户原先选择排序刷新候选：同线路同档位优先，其次同 qn，再同线路，最后兜底。
+  function orderRefreshCandidates(available, context, quality) {
+    var wantedSource = text(context.source);
+    var wantedTier = text(context.tier);
+    var wantedQn = Number(quality.qn) || 0;
+    var ordered = [];
+    function add(item) {
+      if (item && item.url && ordered.indexOf(item) < 0) ordered.push(item);
+    }
+    var i;
+    for (i = 0; i < available.length; i++) {
+      var next = available[i].requestContext || {};
+      if (wantedTier && text(next.tier) === wantedTier &&
+          (!wantedSource || text(next.source) === wantedSource)) add(available[i]);
+    }
+    if (wantedQn) {
+      for (i = 0; i < available.length; i++) {
+        if (Number(available[i].qn) === wantedQn) add(available[i]);
+      }
+    }
+    if (wantedSource) {
+      for (i = 0; i < available.length; i++) {
+        var ctx = available[i].requestContext || {};
+        if (text(ctx.source) === wantedSource) add(available[i]);
+      }
+    }
+    for (i = 0; i < available.length; i++) add(available[i]);
+    return ordered;
+  }
+
   // AngelLive 宿主在播放地址失效/需要重连时可调用此钩子。
   // 重新请求主播 cam 与代理签名地址，并优先返回原先选中的线路和清晰度。
   async function refreshPlayback(payload) {
@@ -604,20 +681,11 @@
     }
     if (!available.length) Host.raise("UPSTREAM", "刷新后没有可用播放地址");
 
-    var wantedSource = text(context.source);
-    var wantedTier = text(context.tier);
-    var wantedQn = Number(quality.qn) || 0;
-    for (var k = 0; k < available.length; k++) {
-      var nextContext = available[k].requestContext || {};
-      if (wantedTier && text(nextContext.tier) === wantedTier &&
-          (!wantedSource || text(nextContext.source) === wantedSource)) return available[k];
-    }
-    if (wantedQn) {
-      for (var n = 0; n < available.length; n++) {
-        if (Number(available[n].qn) === wantedQn) return available[n];
-      }
-    }
-    return available[0];
+    var candidates = orderRefreshCandidates(available, context, quality);
+    // 刷新本身就是失败恢复路径：确认候选清单可达后再交给播放器，
+    // 避免把同一个已失效地址反复返回给它。
+    var reachable = await selectReachableQuality(candidates);
+    return reachable || candidates[0] || available[0];
   }
 
   globalThis.LiveParsePlugin = {
