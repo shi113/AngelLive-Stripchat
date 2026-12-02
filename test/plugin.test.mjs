@@ -216,6 +216,7 @@ test("getRoomDetail resolves a username and normalizes the cam payload", async (
   assert.equal(room.roomTitle, "Alice live");
   assert.equal(room.roomCover, "https://img.example/snapshot.jpg");
   assert.equal(room.liveState, "0");
+  // 未开播/非公开房间不预热代理清晰度。
   assert.equal(requests.length, 2);
 });
 
@@ -236,7 +237,8 @@ test("getPlayback prefers signed proxy qualities, dedupes by qn, and drops inval
   assert.equal(groups[0].cdn, "proxy");
   assert.equal(groups[0].qualitys.length, 3);
   assert.equal(Array.from(groups[0].qualitys, (q) => q.qn).join(","), "10000,1080,720");
-  assert.equal(groups[0].qualitys[0].url, signedPlaylist(1080));
+  // 首次起播没有测速数据，自动档先给 720p；1080p 仍保留在手动档位列表里。
+  assert.equal(groups[0].qualitys[0].url, signedPlaylist(720));
   assert.equal(groups[0].qualitys[0].requestContext.source, "proxy");
   assert.equal(groups[0].qualitys[1].requestContext.tier, "qn:1080");
   assert.equal(groups[0].qualitys[2].title, "720p");
@@ -244,30 +246,36 @@ test("getPlayback prefers signed proxy qualities, dedupes by qn, and drops inval
   assert.equal(requests.length, 4);
 });
 
-test("getPlayback keeps 1080p when the first segment measures high throughput", async () => {
+test("getPlayback upgrades to 1080p after a high-throughput measurement", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) },
     { title: "480p", qn: 480, url: signedPlaylist(480) }
   ];
-  const { plugin, requests } = load(measuredHandler(qualities, {
-    segment: (clock) => {
-      clock.advance(10);
+  const { plugin, clock, requests } = load(measuredHandler(qualities, {
+    segment: (fakeClock) => {
+      fakeClock.advance(10);
       return segmentSample();
     }
   }));
 
-  const groups = await plugin.getPlayback({ roomId: "42" });
-
-  assert.equal(groups[0].qualitys[0].url, signedPlaylist(1080));
-  assert.equal(Array.from(groups[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
+  const first = await plugin.getPlayback({ roomId: "42" });
+  // 首次没有测速数据，先给 720p，同时后台测 1080p 分片。
+  assert.equal(first[0].qualitys[0].url, signedPlaylist(720));
+  assert.equal(Array.from(first[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
+  await flush();
 
   const segment = requests.find((request) => request.url === PROXY + "/seg.ts");
   assert.ok(segment);
   assert.equal(segment.headers.Range, "bytes=0-32767");
   assert.equal(segment.timeoutMs, 1200);
   assert.equal(segment.successCacheTTLms, 0);
-  assert.equal(requests.length, 4);
+
+  // 测速结果足够高，缓存过期后自动档升级回 1080p。
+  clock.advance(21000);
+  const second = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(second[0].qualitys[0].url, signedPlaylist(1080));
+  assert.equal(requests.filter((request) => request.url === PROXY + "/seg.ts").length, 1);
 });
 
 test("getPlayback applies a measured 720p downgrade after the fast first resolve", async () => {
@@ -276,7 +284,7 @@ test("getPlayback applies a measured 720p downgrade after the fast first resolve
     { title: "720p", qn: 720, url: signedPlaylist(720) },
     { title: "480p", qn: 480, url: signedPlaylist(480) }
   ];
-  // 32KB / 50ms ≈ 5.2Mbps，预留 35% 余量后不足以支撑 1080p 的估算码率。
+  // 32KB / 50ms ≈ 5.2Mbps，预留 40% 余量后不足以支撑 1080p 的估算码率。
   const { plugin, clock, requests } = load(measuredHandler(qualities, {
     segment: (fakeClock) => {
       fakeClock.advance(50);
@@ -285,8 +293,8 @@ test("getPlayback applies a measured 720p downgrade after the fast first resolve
   }));
 
   const first = await plugin.getPlayback({ roomId: "42" });
-  // 首次起播不等待测速，先把可达的最高档交给播放器。
-  assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
+  // 首次起播不等待测速，先给保守的 720p。
+  assert.equal(first[0].qualitys[0].url, signedPlaylist(720));
   await flush();
 
   // 播放结果缓存过期后重新解析，但测速结果仍在缓存内，直接降到 720p。
@@ -318,7 +326,7 @@ test("getPlayback applies the lowest tier when the cached measurement is poor", 
   }));
 
   const first = await plugin.getPlayback({ roomId: "42" });
-  assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
+  assert.equal(first[0].qualitys[0].url, signedPlaylist(720));
   await flush();
 
   clock.advance(21000);
@@ -348,7 +356,7 @@ test("getPlayback chooses a conservative tier without measuring when the playlis
   assert.equal(requests.length, 3);
 });
 
-test("getPlayback keeps the top tier when the segment probe fails fast", async () => {
+test("getPlayback keeps the conservative tier when the segment probe fails fast", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) }
@@ -358,13 +366,13 @@ test("getPlayback keeps the top tier when the segment probe fails fast", async (
   }));
 
   const first = await plugin.getPlayback({ roomId: "42" });
-  // 快速失败可能只是 Range 不受支持，不能据此误判为慢网。
-  assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
+  // 快速失败可能只是 Range 不受支持，不能据此误判为慢网；保持保守的 720p。
+  assert.equal(first[0].qualitys[0].url, signedPlaylist(720));
   await flush();
 
   clock.advance(21000);
   const second = await plugin.getPlayback({ roomId: "42" });
-  assert.equal(second[0].qualitys[0].url, signedPlaylist(1080));
+  assert.equal(second[0].qualitys[0].url, signedPlaylist(720));
 });
 
 test("getPlayback treats a cached near-timeout measurement as a slow network", async () => {
@@ -381,7 +389,7 @@ test("getPlayback treats a cached near-timeout measurement as a slow network", a
   }));
 
   const first = await plugin.getPlayback({ roomId: "42" });
-  assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
+  assert.equal(first[0].qualitys[0].url, signedPlaylist(720));
   await flush();
 
   clock.advance(21000);
@@ -431,7 +439,7 @@ test("getPlayback returns before the background segment probe completes", async 
 
   const groups = await plugin.getPlayback({ roomId: "42" });
 
-  assert.equal(groups[0].qualitys[0].url, signedPlaylist(1080));
+  assert.equal(groups[0].qualitys[0].url, signedPlaylist(720));
   assert.equal(typeof releaseSegment, "function");
   releaseSegment();
   await flush();
@@ -841,6 +849,211 @@ test("API failures and malformed JSON produce readable errors", async () => {
     return { status: 200, bodyText: "not-json" };
   });
   await assert.rejects(malformed.plugin.getRooms({ page: 1 }), /格式无法识别/);
+});
+
+test("getPlayback returns the proxy address without waiting for a stalled cam", async () => {
+  let releaseCam = null;
+  const camGate = new Promise((resolve) => { releaseCam = resolve; });
+  const { plugin, requests } = load(async (options) => {
+    if (options.url === CAM_URL) {
+      await camGate;
+      return ok(camData());
+    }
+    if (options.url === PROXY + "/qualities?room=alice") {
+      return ok({ qualitys: [{ title: "720p", qn: 720, url: signedPlaylist(720) }] });
+    }
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: playlistBody() };
+    }
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  try {
+    const groups = await Promise.race([
+      plugin.getPlayback({ roomId: "42", userName: "alice" }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("playback waited for cam")), 80))
+    ]);
+    assert.equal(groups[0].cdn, "proxy");
+    assert.equal(groups[0].qualitys[0].url, signedPlaylist(720));
+    assert.ok(requests.some((request) => request.url === CAM_URL));
+  } finally {
+    releaseCam();
+    await flush();
+  }
+});
+
+test("background measurement applies to cached playback results before cache expiry", async () => {
+  const qualities = [
+    { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
+    { title: "720p", qn: 720, url: signedPlaylist(720) },
+    { title: "480p", qn: 480, url: signedPlaylist(480) }
+  ];
+  const { plugin, clock, requests } = load(measuredHandler(qualities, {
+    segment: (fakeClock) => {
+      fakeClock.advance(200);
+      return segmentSample();
+    }
+  }));
+
+  const first = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(first[0].qualitys[0].url, signedPlaylist(720));
+  await flush();
+  const requestCount = requests.length;
+
+  // 仍在 20 秒播放缓存内，但后台测速已完成：直接复用缓存并按测速结果降档。
+  clock.advance(2000);
+  const second = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(second[0].qualitys[0].url, signedPlaylist(480));
+  assert.equal(requests.length, requestCount);
+});
+
+test("getPlayback picks the first successful alternative by TTFB", async () => {
+  const top = signedPlaylist(1080);
+  const slow = signedPlaylist(720);
+  const fast = signedPlaylist(480);
+  const { plugin } = load((options) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") {
+      return ok({
+        qualitys: [
+          { title: "1080p", qn: 1080, url: top },
+          { title: "720p", qn: 720, url: slow },
+          { title: "480p", qn: 480, url: fast }
+        ]
+      });
+    }
+    if (options.url === top) return httpStatus(503);
+    if (options.url === slow) {
+      return new Promise((resolve) => {
+        setTimeout(() => resolve({ status: 200, bodyText: playlistBody() }), 30);
+      });
+    }
+    if (options.url === fast) {
+      return new Promise((resolve) => {
+        setTimeout(() => resolve({ status: 200, bodyText: playlistBody() }), 5);
+      });
+    }
+    if (options.url.indexOf("https://edge-hls.") === 0) return httpStatus(404);
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  const groups = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(groups[0].qualitys[0].url, fast);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+});
+
+test("direct fallback starts before the remaining proxy probes finish", async () => {
+  const top = signedPlaylist(1080);
+  const slow = signedPlaylist(720);
+  const master = [
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,NAME=\"720p\"",
+    "720.m3u8"
+  ].join("\n");
+  const events = [];
+  let releaseSlow = null;
+  const slowGate = new Promise((resolve) => { releaseSlow = resolve; });
+
+  const { plugin } = load(async (options) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") {
+      return ok({
+        qualitys: [
+          { title: "1080p", qn: 1080, url: top },
+          { title: "720p", qn: 720, url: slow }
+        ]
+      });
+    }
+    if (options.url === top) return httpStatus(503);
+    if (options.url === slow) {
+      events.push("slow-start");
+      await slowGate;
+      events.push("slow-end");
+      return httpStatus(503);
+    }
+    if (options.url === "https://edge-hls.doppiocdn.org/hls/alice/master/alice_auto.m3u8") {
+      events.push("direct-ok");
+      releaseSlow();
+      return { status: 200, bodyText: master };
+    }
+    if (options.url.indexOf("https://edge-hls.") === 0) {
+      events.push("direct-other");
+      return httpStatus(404);
+    }
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  const groups = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(groups[0].cdn, "doppiocdn");
+  assert.ok(events.indexOf("direct-ok") >= 0);
+  assert.ok(events.indexOf("direct-ok") < events.indexOf("slow-end"));
+});
+
+test("getPlayback falls back to direct HLS when cam times out but the username is known", async () => {
+  const master = [
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,NAME=\"720p\"",
+    "720.m3u8"
+  ].join("\n");
+  const { plugin } = load((options) => {
+    if (options.url === CAM_URL) return httpStatus(503);
+    if (options.url === PROXY + "/qualities?room=alice") return httpStatus(503);
+    if (options.url === "https://edge-hls.doppiocdn.org/hls/alice/master/alice_auto.m3u8") {
+      return { status: 200, bodyText: master };
+    }
+    if (options.url.indexOf("https://edge-hls.") === 0) return httpStatus(404);
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  const groups = await plugin.getPlayback({ roomId: "42", userName: "alice" });
+  assert.equal(groups[0].cdn, "doppiocdn");
+  assert.equal(groups[0].qualitys[0].url, "https://edge-hls.doppiocdn.org/hls/alice/master/alice_auto.m3u8");
+  assert.equal(groups[0].qualitys[1].qn, 720);
+});
+
+test("getRooms caches numeric IDs so playback by username skips user-ids", async () => {
+  const { plugin, requests } = load((options) => {
+    if (options.url.indexOf(API + "/models?") === 0) {
+      return ok({ models: [{ id: 42, username: "alice", isOnline: true, topic: "Alice" }] });
+    }
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") {
+      return ok({ qualitys: [{ title: "720p", qn: 720, url: signedPlaylist(720) }] });
+    }
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: playlistBody() };
+    }
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  await plugin.getRooms({ page: 1 });
+  const groups = await plugin.getPlayback({ userName: "alice" });
+
+  assert.equal(groups[0].cdn, "proxy");
+  assert.equal(requests.some((request) => request.url === API + "/users/user-ids/alice"), false);
+  assert.ok(requests.some((request) => request.url === CAM_URL));
+});
+
+test("getRoomDetail prewarms qualities for the next playback", async () => {
+  const { plugin, requests } = load((options) => {
+    if (options.url === API + "/users/user-ids/alice") return ok(42);
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") {
+      return ok({ qualitys: [{ title: "720p", qn: 720, url: signedPlaylist(720) }] });
+    }
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: playlistBody() };
+    }
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  await plugin.getRoomDetail({ userName: "alice" });
+  await flush();
+
+  const groups = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(groups[0].cdn, "proxy");
+  assert.equal(groups[0].qualitys[0].url, signedPlaylist(720));
+  assert.equal(requests.filter((request) => request.url === PROXY + "/qualities?room=alice").length, 1);
 });
 
 test("manifest.json exposes the plugin contract used by the host", () => {

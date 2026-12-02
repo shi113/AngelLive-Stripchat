@@ -10,8 +10,11 @@
   var PROXY_PROBE_TIMEOUT_MS = 2500;
   var SEGMENT_PROBE_TIMEOUT_MS = 1200;
   var SEGMENT_PROBE_BYTES = 32768;
-  var SLOW_PLAYLIST_MS = 1000;
-  var BANDWIDTH_SAFETY_RATIO = 0.65;
+  var SLOW_PLAYLIST_MS = 800;
+  // 首次起播没有测速数据时最高只给 720p，避免一上来拉 1080p 造成缓冲。
+  var AUTO_FIRST_PLAY_MAX_QN = 720;
+  // 预留 40% 波动余量；网络抖动时宁可降一档，也不要把带宽吃满。
+  var BANDWIDTH_SAFETY_RATIO = 0.6;
   var CONSERVATIVE_KBPS = 2000;
   // 起播总预算：超过后返回当前最优候选，不再继续等待剩余探测。
   var PLAYBACK_BUDGET_MS = 5000;
@@ -22,7 +25,7 @@
   var CAM_CACHE_TTL_MS = 30000;
   var ROOM_NAME_TTL_MS = 300000;
   var QUALITIES_CACHE_TTL_MS = 15000;
-  var MEASUREMENT_CACHE_TTL_MS = 60000;
+  var MEASUREMENT_CACHE_TTL_MS = 90000;
   var CACHE_LIMIT = 64;
   var UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
   var HLS_HOSTS = ["doppiocdn.com", "doppiocdn.net", "doppiocdn.org"];
@@ -35,7 +38,9 @@
   var playbackCache = Object.create(null);
   var camCache = Object.create(null);
   var roomNameCache = Object.create(null);
+  var roomIdCache = Object.create(null);
   var qualitiesCache = Object.create(null);
+  var qualitiesInFlight = Object.create(null);
   var measurementCache = Object.create(null);
 
   function text(v) {
@@ -126,6 +131,17 @@
     return text(readCache(roomNameCache, id)).trim();
   }
 
+  function rememberRoomId(name, id) {
+    var normalized = cacheKey(name);
+    var value = text(id).trim();
+    if (!normalized || !value || !/^\d+$/.test(value)) return;
+    writeCache(roomIdCache, normalized, value, ROOM_NAME_TTL_MS);
+  }
+
+  function cachedRoomId(name) {
+    return text(readCache(roomIdCache, name)).trim();
+  }
+
   function readPlaybackCache(key) {
     var entry = playbackCache[cacheKey(key)];
     if (!entry) return null;
@@ -145,11 +161,13 @@
 
   function writePlaybackCache(key, groups) {
     if (!groups || !groups.length) return;
+    var ttl = cacheTtlForGroups(groups);
+    if (ttl <= 0) return;
     var value = cloneValue(groups);
     var normalized = cacheKey(key);
     if (!normalized) return;
     var now = Date.now();
-    playbackCache[normalized] = { value: value, createdAt: now, expiresAt: now + PLAYBACK_CACHE_TTL_MS };
+    playbackCache[normalized] = { value: value, createdAt: now, expiresAt: now + ttl };
     pruneCache(playbackCache);
   }
 
@@ -165,7 +183,13 @@
 
   function writeQualitiesCache(username, list) {
     if (!Array.isArray(list) || !list.length) return;
-    writeCache(qualitiesCache, username, cloneValue(list), QUALITIES_CACHE_TTL_MS);
+    var urls = [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].url) urls.push(list[i].url);
+    }
+    var ttl = cacheTtlForUrls(urls, QUALITIES_CACHE_TTL_MS);
+    if (ttl <= 0) return;
+    writeCache(qualitiesCache, username, cloneValue(list), ttl);
   }
 
   function measurementCacheKey(roomId, quality) {
@@ -319,6 +343,7 @@
       // 列表阶段就记住房间 ID -> 用户名，用户点进播放时可立即并行拉取代理清晰度。
       rememberRoomName(room.roomId, room.userName);
       rememberRoomName(room.userName, room.userName);
+      rememberRoomId(room.userName, room.roomId);
       out.push(room);
     }
     return out;
@@ -352,7 +377,7 @@
       var capDeadline = Date.now() + timeoutCap;
       fetchDeadline = deadline ? Math.min(deadline, capDeadline) : capDeadline;
     }
-    var id = await resolveUserId(idOrName, fetchDeadline);
+    var id = text(cachedRoomId(idOrName)).trim() || await resolveUserId(idOrName, fetchDeadline);
     var data = await requestJSON(
       API + "/v2/models/" + queryEncode(id) + "/cam",
       boundedTimeout(15000, fetchDeadline)
@@ -368,6 +393,36 @@
     var userWrap = root.user || {};
     var user = userWrap.user || userWrap;
     return user || {};
+  }
+
+  function camInfoFromFetch(fetched, fallbackId) {
+    var data = fetched && fetched.data || {};
+    var cam = data.cam || {};
+    var user = extractUser(data);
+    var status = normalizeStatus(first(user, ["status"], ""));
+    var isLive = first(user, ["isLive"], first(cam, ["isCamActive", "isCamAvailable"], false));
+    var playbackId = text(fetched && fetched.id) || text(fallbackId);
+    var username = text(first(user, ["username"], "")) || text(fallbackId);
+    var streamName = text(first(cam, ["streamName"], fetched && fetched.id)) || username;
+    return {
+      cam: cam,
+      user: user,
+      status: status,
+      isLive: isLive,
+      playbackId: playbackId,
+      username: username,
+      streamName: streamName
+    };
+  }
+
+  function assertPublicCam(info) {
+    if (!info) return;
+    if (info.status && info.status !== "public" && info.status !== "groupshow") {
+      Host.raise("UPSTREAM", "主播当前不在公开直播（状态: " + info.status + "）");
+    }
+    if (isFalseFlag(info.isLive)) {
+      Host.raise("UPSTREAM", "主播未开播");
+    }
   }
 
   async function getModelDetail(idOrName) {
@@ -389,6 +444,9 @@
     room.roomId = text(model.id);
     rememberRoomName(room.roomId, room.userName);
     rememberRoomName(room.userName, room.userName);
+    rememberRoomId(room.userName, room.roomId);
+    // 详情页通常紧挨着播放请求：直播中才预热代理清晰度，点播放时可直接命中。
+    if (room.liveState === "1") prewarmProxyQualities(room.userName);
     return room;
   }
 
@@ -508,7 +566,7 @@
   // 先探测最高档；命中时只发一个请求。最高档失败后再并发探测其余档位，
   // 取最先成功的档位，而不是按数组顺序等待最慢的超时。
   // 总预算耗尽时直接返回最高档作为候选，交给播放器先尝试连接。
-  async function selectReachableQuality(qualities, deadline) {
+  async function selectReachableQuality(qualities, deadline, onFirstFailure) {
     var unique = [];
     var seen = Object.create(null);
     for (var u = 0; u < qualities.length; u++) {
@@ -522,6 +580,10 @@
     if (firstTimeout <= 0) return unverifiedTop(unique);
     var first = await inspectPlaylist(unique[0].url, firstTimeout);
     if (first) return { quality: unique[0], body: first.body, elapsedMs: first.elapsedMs };
+    if (onFirstFailure) {
+      // 最高档不可达时立刻并行启动直连兜底，不让“代理失败 → 直连”继续串行等待。
+      try { onFirstFailure(); } catch (e) {}
+    }
     if (boundedTimeout(PROXY_PROBE_TIMEOUT_MS, deadline) <= 0) return unverifiedTop(unique);
 
     var rest = unique.slice(1);
@@ -657,6 +719,44 @@
     return qualities[qualities.length - 1];
   }
 
+  // 没有测速数据时先给 720p 及以下，避免首次起播就拉最高档导致持续缓冲。
+  function chooseInitialQuality(qualities, startIndex) {
+    for (var i = startIndex; i < qualities.length; i++) {
+      var qn = effectiveQn(qualities[i]);
+      if (!qn || qn <= AUTO_FIRST_PLAY_MAX_QN) return qualities[i];
+    }
+    return qualities[qualities.length - 1];
+  }
+
+  // 把后台测速结果应用到已缓存的播放结果：重进/刷新时无需重新探测也能降档。
+  function applyCachedMeasurement(groups) {
+    if (!groups || !groups.length) return groups;
+    // 直连回退的自动档是 master，不能拿代理测速结果替换成未验证的子清单。
+    if (text(groups[0] && groups[0].cdn) !== "proxy") return groups;
+    var auto = null;
+    var explicit = [];
+    for (var i = 0; i < groups.length; i++) {
+      var list = groups[i] && groups[i].qualitys || [];
+      for (var j = 0; j < list.length; j++) {
+        var item = list[j];
+        if (!item) continue;
+        if (Number(item.qn) === AUTO_QN || text(item.requestContext && item.requestContext.tier) === "auto") auto = item;
+        else explicit.push(item);
+      }
+    }
+    if (!auto || !explicit.length) return groups;
+    var sample = readMeasurementCache(measurementCacheKey(auto.roomId, explicit[0]));
+    if (!sample) return groups;
+    var chosen = null;
+    if (sample.kbps) {
+      chosen = chooseSustainableQuality(explicit, 0, sample);
+    } else if (sample.elapsedMs >= SEGMENT_PROBE_TIMEOUT_MS * 0.8) {
+      chosen = chooseConservativeQuality(explicit, 0);
+    }
+    if (chosen && chosen.url) auto.url = chosen.url;
+    return groups;
+  }
+
   async function getCategories() {
     return [{
       id: "girls",
@@ -728,16 +828,45 @@
   }
 
   // 只接受代理返回的带签名清单地址（/playlist? + exp + sig）
+  function signedExpiryMs(url) {
+    var match = text(url).match(/[?&]exp=(\d+)/);
+    if (!match) return 0;
+    var expires = Number(match[1]);
+    if (!isFinite(expires) || expires <= 0) return 0;
+    // 兼容秒/毫秒时间戳。
+    return expires < 1000000000000 ? expires * 1000 : expires;
+  }
+
+  function cacheTtlForUrls(urls, ttlMs) {
+    var ttl = ttlMs;
+    var now = Date.now();
+    for (var i = 0; i < urls.length; i++) {
+      // 只让代理签名地址的 exp 影响缓存；直连 CDN 的同名参数语义不同。
+      if (text(urls[i]).indexOf(PROXY_BASE + "/playlist?") !== 0) continue;
+      var expires = signedExpiryMs(urls[i]);
+      // 给播放器留出 5 秒启动余量，缓存不能超过签名有效期。
+      if (expires) ttl = Math.min(ttl, expires - now - 5000);
+    }
+    return Math.max(0, ttl);
+  }
+
+  function cacheTtlForGroups(groups) {
+    var urls = [];
+    for (var i = 0; i < groups.length; i++) {
+      var list = groups[i] && groups[i].qualitys || [];
+      for (var j = 0; j < list.length; j++) {
+        if (list[j] && list[j].url) urls.push(list[j].url);
+      }
+    }
+    return cacheTtlForUrls(urls, PLAYBACK_CACHE_TTL_MS);
+  }
+
   function isSignedProxyPlaylistUrl(url) {
     var value = text(url).trim();
     if (value.indexOf(PROXY_BASE + "/playlist?") !== 0 || !/[?&]sig=[^&]+/.test(value)) return false;
-    var match = value.match(/[?&]exp=(\d+)/);
-    if (!match) return false;
-    var expires = Number(match[1]);
-    // 兼容秒/毫秒时间戳；给播放器留出少量启动余量。
-    var now = Date.now();
-    if (expires < 1000000000000) expires *= 1000;
-    return isFinite(expires) && expires > now + 5000;
+    var expires = signedExpiryMs(value);
+    if (!expires) return false;
+    return expires > Date.now() + 5000;
   }
 
   async function requestProxyJSON(url, username, timeoutMs) {
@@ -766,9 +895,7 @@
   }
 
   // 从代理拉取可用清晰度；只保留带签名的清单地址，失败返回空数组
-  async function fetchProxyQualities(username, deadline) {
-    var cached = readQualitiesCache(username);
-    if (cached) return cached;
+  async function fetchProxyQualitiesRemote(username, deadline) {
     var timeout = boundedTimeout(4000, deadline);
     if (timeout <= 0) return [];
     var data = null;
@@ -808,6 +935,28 @@
     return cloneValue(unique);
   }
 
+  async function fetchProxyQualities(username, deadline) {
+    var key = cacheKey(username);
+    if (!key) return [];
+    var cached = readQualitiesCache(username);
+    if (cached) return cached;
+    if (qualitiesInFlight[key]) return await qualitiesInFlight[key];
+    var task = fetchProxyQualitiesRemote(username, deadline);
+    qualitiesInFlight[key] = task;
+    try {
+      return await task;
+    } finally {
+      if (qualitiesInFlight[key] === task) delete qualitiesInFlight[key];
+    }
+  }
+
+  // 详情页预取，不阻塞界面；失败就当作没预热。
+  function prewarmProxyQualities(username) {
+    var name = text(username).trim();
+    if (!name || readQualitiesCache(name) || qualitiesInFlight[cacheKey(name)]) return;
+    fetchProxyQualities(name, Date.now() + PLAYBACK_BUDGET_MS).catch(function () {});
+  }
+
   // 0.3.1 已验证的 LiveQualityModel 形态，保持不变
   function makeQuality(roomId, title, qn, url, headers, source, tier) {
     return {
@@ -833,151 +982,130 @@
     };
   }
 
-  async function getPlaybackInternal(payload) {
-    payload = payload || {};
-    var idOrName = payload.roomId || payload.userId || payload.userName || payload.username || "";
-    if (!idOrName) Host.raise("UPSTREAM", "缺少主播标识");
-    var deadline = Date.now() + PLAYBACK_BUDGET_MS;
-
-    // 用户名来源优先级：调用方参数 > 房间 ID 对应的用户名缓存。
-    // 有用户名时，代理清晰度请求与 cam 请求并行，起播少等一次串行往返。
-    var hintedName = text(payload.userName || payload.username || "").trim();
-    if (!hintedName) {
-      var rawId = text(idOrName).trim();
-      if (rawId && !/^\d+$/.test(rawId)) hintedName = rawId;
-      else hintedName = cachedRoomName(rawId);
-    }
-    var proxyTask = hintedName ? fetchProxyQualities(hintedName, deadline) : null;
-
-    var fetched = null;
-    var camError = null;
-    try {
-      // 已有用户名时 cam 只用于确认开播状态，最多等 1.5 秒；
-      // 代理清晰度通常已经先返回，不能继续把起播卡在 cam 上。
-      fetched = await fetchCam(
-        idOrName,
-        deadline,
-        hintedName ? PLAYBACK_CAM_FAST_TIMEOUT_MS : PLAYBACK_CAM_TIMEOUT_MS
-      );
-    } catch (e) {
-      camError = e;
-    }
-
-    var cam = {};
-    var user = {};
-    var playbackId = text(idOrName);
-    var username = hintedName;
-    var streamName = "";
-    if (fetched) {
-      cam = (fetched.data && fetched.data.cam) || {};
-      user = extractUser(fetched.data);
-      var status = normalizeStatus(first(user, ["status"], ""));
-      var isLive = first(user, ["isLive"], first(cam, ["isCamActive", "isCamAvailable"], false));
-      streamName = text(first(cam, ["streamName"], fetched.id));
-      username = text(first(user, ["username"], "")) || username;
-      playbackId = text(fetched.id) || playbackId;
-
-      if (status && status !== "public" && status !== "groupshow") {
-        Host.raise("UPSTREAM", "主播当前不在公开直播（状态: " + status + "）");
-      }
-      if (isFalseFlag(isLive)) {
-        Host.raise("UPSTREAM", "主播未开播");
-      }
-      rememberRoomName(playbackId, username);
-      rememberRoomName(username, username);
-    } else if (!hintedName) {
-      // 没有用户名缓存时 cam 是必需信息，失败后不再空等其它探测。
-      throw camError || new Error("无法获取主播信息");
-    }
-
-    if (!username) username = text(idOrName);
-    if (!streamName) streamName = username;
-    if (!streamName) Host.raise("UPSTREAM", "无法获取流名称");
-
-    var headers = {
+  function playbackHeaders() {
+    return {
       referer: REFERER,
       origin: "https://stripchat.com",
       "user-agent": UA
     };
+  }
 
-    // 0.3.2: 优先走代理播放 —— 代理已解密 Mouflon，返回带签名的干净清单
-    var proxyQualities = [];
-    if (proxyTask) proxyQualities = await proxyTask;
-    else if (username) proxyQualities = await fetchProxyQualities(username, deadline);
-    if (fetched && hintedName && username && username.toLowerCase() !== hintedName.toLowerCase()) {
-      proxyQualities = await fetchProxyQualities(username, deadline);
+  function newDirectState(streamName) {
+    return { streamName: text(streamName), task: null, value: undefined };
+  }
+
+  // 代理最高档失败时立即并行探测直连，避免“代理全失败 → 再等直连”的串行回退。
+  function startDirectProbe(state, deadline) {
+    if (!state || !state.streamName || state.task) return;
+    if (boundedTimeout(4500, deadline) <= 0) return;
+    var masterGroups = buildMasterUrls(state.streamName);
+    state.task = findFirstValidMaster(masterGroups.auto.concat(masterGroups.standard), deadline)
+      .then(function (value) {
+        state.value = value;
+        return value;
+      })
+      .catch(function () {
+        state.value = null;
+        return null;
+      });
+  }
+
+  async function buildProxyGroups(proxyQualities, playbackId, username, deadline, streamName, directState) {
+    if (!proxyQualities || !proxyQualities.length) return null;
+    var selected = await selectReachableQuality(proxyQualities, deadline, function () {
+      startDirectProbe(directState, deadline);
+    });
+    if (!selected) {
+      // 代理全失败但直连已验证成功时，直接返回直连，不再等 cam。
+      if (directState && directState.value) {
+        return await buildDirectGroups(streamName, playbackId, username, deadline, directState.value);
+      }
+      return null;
+    }
+    // 预算耗尽时如果直连已经验证成功，优先返回已验证的直连，而不是未验证的代理候选。
+    if (selected.timedOut && directState && directState.value) {
+      return await buildDirectGroups(streamName, playbackId, username, deadline, directState.value);
     }
 
-    if (proxyQualities.length) {
-      var selected = await selectReachableQuality(proxyQualities, deadline);
-      if (selected) {
-        var bestProxy = selected.quality;
-        var bestIndex = proxyQualities.indexOf(bestProxy);
-        var playQuality = bestProxy;
-        // 只有拿到清单正文才需要选档；预算耗尽时的未验证候选直接先交给播放器。
-        if (selected.body) {
-          if (selected.elapsedMs >= SLOW_PLAYLIST_MS) {
-            // 清单本身已经慢，直接降档，不再追加测速。
-            playQuality = chooseConservativeQuality(proxyQualities, bestIndex);
-          } else {
-            var mKey = measurementCacheKey(playbackId, bestProxy);
-            var cachedMeasurement = readMeasurementCache(mKey);
-            if (cachedMeasurement) {
-              // 首次起播不等待测速；重进/刷新时复用之前的测速结果降档。
-              if (cachedMeasurement.kbps) {
-                playQuality = chooseSustainableQuality(proxyQualities, bestIndex, cachedMeasurement);
-              } else if (cachedMeasurement.elapsedMs >= SEGMENT_PROBE_TIMEOUT_MS * 0.8) {
-                playQuality = chooseConservativeQuality(proxyQualities, bestIndex);
-              }
-            } else if (shouldMeasurePlayback(bestProxy) &&
-                       boundedTimeout(SEGMENT_PROBE_TIMEOUT_MS, deadline) > 200) {
-              // 后台测速，不阻塞本次返回；结果供短时间内的刷新/重进复用。
-              scheduleMeasurement(mKey, selected);
-            }
+    var bestProxy = selected.quality;
+    var bestIndex = proxyQualities.indexOf(bestProxy);
+    if (bestIndex < 0) bestIndex = 0;
+    var playQuality = bestProxy;
+
+    // 只有拿到清单正文才需要选档；预算耗尽时的未验证候选直接先交给播放器。
+    if (selected.body) {
+      if (selected.elapsedMs >= SLOW_PLAYLIST_MS) {
+        // 清单本身已经慢，直接降档，不再追加测速。
+        playQuality = chooseConservativeQuality(proxyQualities, bestIndex);
+      } else {
+        var mKey = measurementCacheKey(playbackId, bestProxy);
+        var cachedMeasurement = readMeasurementCache(mKey);
+        if (cachedMeasurement && cachedMeasurement.kbps) {
+          // 重进/刷新时复用之前的测速结果，选可持续的最高档。
+          playQuality = chooseSustainableQuality(proxyQualities, bestIndex, cachedMeasurement);
+        } else if (cachedMeasurement &&
+                   cachedMeasurement.elapsedMs >= SEGMENT_PROBE_TIMEOUT_MS * 0.8) {
+          // 测速接近超时，按弱网处理。
+          playQuality = chooseConservativeQuality(proxyQualities, bestIndex);
+        } else {
+          if (!cachedMeasurement && shouldMeasurePlayback(bestProxy) &&
+              boundedTimeout(SEGMENT_PROBE_TIMEOUT_MS, deadline) > 200) {
+            // 后台测速，不阻塞本次返回；结果供刷新/重进复用。
+            scheduleMeasurement(mKey, selected);
           }
+          // 没有可信测速数据时首次起播先给 720p 及以下，避免一上来拉 1080p。
+          playQuality = chooseInitialQuality(proxyQualities, bestIndex);
         }
-        var qualities = [];
-        // 0.3.3: 自动档直接走可达的代理清单，不再经过 master
-        // （master 多一跳，直播分片 2 秒一滑，播放器拿到第一片时已过期，卡在「正在连接」）
-        qualities.push(makeQuality(playbackId, "自动", AUTO_QN, playQuality.url, headers, "proxy", "auto"));
-        // 只保留首个可达档位及其后的档位，避免把已确认失效的更高档继续展示。
-        for (var p = bestIndex; p < proxyQualities.length; p++) {
-          var pq = proxyQualities[p];
-          qualities.push(makeQuality(
-            playbackId,
-            pq.title || (pq.qn ? pq.qn + "p" : "清晰度"),
-            pq.qn || (FALLBACK_QN_BASE - p),
-            pq.url,
-            headers,
-            "proxy",
-            "qn:" + text(pq.qn || (FALLBACK_QN_BASE - p))
-          ));
-        }
-        var groups = [{
-          cdn: "proxy",
-          displayName: "Stripchat",
-          qualitys: qualities
-        }];
-        // 只缓存已验证可达的结果；预算耗尽时的未验证候选不进入缓存。
-        if (selected.body) {
-          writePlaybackCache(playbackId, groups);
-          writePlaybackCache(username, groups);
-        }
-        return groups;
       }
     }
 
-    // 代理无可用清晰度或清单全部不可达时，回退直连 HLS。
-    // auto 与 standard 一次性并发探测，失败路径不再串行等待两组超时。
+    var headers = playbackHeaders();
+    var qualities = [];
+    // 0.3.3: 自动档直接走可达的代理清单，不再经过 master
+    // （master 多一跳，直播分片 2 秒一滑，播放器拿到第一片时已过期，卡在「正在连接」）
+    qualities.push(makeQuality(playbackId, "自动", AUTO_QN, playQuality.url, headers, "proxy", "auto"));
+    // 只保留首个可达档位及其后的档位，避免把已确认失效的更高档继续展示。
+    for (var p = bestIndex; p < proxyQualities.length; p++) {
+      var pq = proxyQualities[p];
+      qualities.push(makeQuality(
+        playbackId,
+        pq.title || (pq.qn ? pq.qn + "p" : "清晰度"),
+        pq.qn || (FALLBACK_QN_BASE - p),
+        pq.url,
+        headers,
+        "proxy",
+        "qn:" + text(pq.qn || (FALLBACK_QN_BASE - p))
+      ));
+    }
+    var groups = [{
+      cdn: "proxy",
+      displayName: "Stripchat",
+      qualitys: qualities
+    }];
+    // 只缓存已验证可达的结果；预算耗尽时的未验证候选不进入缓存。
+    if (selected.body) {
+      writePlaybackCache(playbackId, groups);
+      if (username) writePlaybackCache(username, groups);
+    }
+    return groups;
+  }
+
+  async function buildDirectGroups(streamName, playbackId, username, deadline, prefetched) {
+    if (!streamName) Host.raise("UPSTREAM", "无法获取流名称");
     var masterGroups = buildMasterUrls(streamName);
-    var foundMaster = await findFirstValidMaster(masterGroups.auto.concat(masterGroups.standard), deadline);
+    // prefetched 可能是已启动的探测任务：直接复用，避免代理失败后再串行等一轮。
+    var foundMaster = prefetched === undefined
+      ? await findFirstValidMaster(masterGroups.auto.concat(masterGroups.standard), deadline)
+      : await prefetched;
     var masterUrl = foundMaster ? foundMaster.url : masterGroups.auto[0];
     var masterText = foundMaster ? foundMaster.body : "";
 
     var parsed = parseMasterQualities(masterText || "", masterUrl);
+    var headers = playbackHeaders();
     var directQualities = [];
 
-    // 自动档（master）
+    // 直连只有 master 是已验证的，自动档保留 master 作为兜底；
+    // 代理路径已经直接返回具体档位的 media playlist，不需要再经过 master。
     directQualities.push(makeQuality(playbackId, "自动", AUTO_QN, masterUrl, headers, "direct", "auto"));
 
     for (var q = 0; q < parsed.length; q++) {
@@ -1003,9 +1131,121 @@
     }];
     if (foundMaster) {
       writePlaybackCache(playbackId, directGroups);
-      writePlaybackCache(username, directGroups);
+      if (username) writePlaybackCache(username, directGroups);
     }
     return directGroups;
+  }
+
+  async function getPlaybackInternal(payload) {
+    payload = payload || {};
+    var idOrName = payload.roomId || payload.userId || payload.userName || payload.username || "";
+    if (!idOrName) Host.raise("UPSTREAM", "缺少主播标识");
+    var deadline = Date.now() + PLAYBACK_BUDGET_MS;
+
+    // 用户名来源优先级：房间标识本身 > 房间 ID 对应的用户名缓存 > 调用方参数。
+    // 有用户名时代理清晰度与 cam 同时开始，但返回只等代理，不再等 cam。
+    var rawId = text(idOrName).trim();
+    var hintedName = text(payload.userName || payload.username || "").trim();
+    if (rawId && !/^\d+$/.test(rawId)) {
+      hintedName = rawId;
+    } else {
+      var knownName = cachedRoomName(rawId);
+      if (knownName) hintedName = knownName;
+    }
+    var numericId = /^\d+$/.test(rawId) ? rawId : "";
+    var proxyLookupName = hintedName;
+
+    var camState = { fetched: null, error: null };
+    var camTask = fetchCam(
+      idOrName,
+      deadline,
+      hintedName ? PLAYBACK_CAM_FAST_TIMEOUT_MS : PLAYBACK_CAM_TIMEOUT_MS
+    ).then(function (fetched) {
+      camState.fetched = fetched;
+      var info = camInfoFromFetch(fetched, rawId);
+      if (info.username) {
+        rememberRoomName(info.playbackId, info.username);
+        rememberRoomName(info.username, info.username);
+        rememberRoomId(info.username, info.playbackId);
+      }
+      return fetched;
+    }).catch(function (error) {
+      camState.error = error;
+      return null;
+    });
+
+    var proxyTask = proxyLookupName
+      ? fetchProxyQualities(proxyLookupName, deadline)
+      : null;
+
+    var info = null;
+    var proxyQualities = [];
+    var directState = newDirectState(hintedName || numericId);
+
+    if (hintedName) {
+      // 用户名已知：代理是主路径，只等清晰度+清单，不等 cam。
+      proxyQualities = await proxyTask;
+      if (camState.fetched) info = camInfoFromFetch(camState.fetched, rawId);
+      if (info) assertPublicCam(info);
+      if (proxyQualities.length) {
+        var fastId = info ? info.playbackId : (numericId || hintedName);
+        var fastName = info ? info.username : hintedName;
+        var fastStream = info ? info.streamName : hintedName;
+        directState = newDirectState(fastStream);
+        var fastGroups = await buildProxyGroups(
+          proxyQualities, fastId, fastName, deadline, fastStream, directState
+        );
+        if (fastGroups) return fastGroups;
+      }
+
+      // 代理不可用：这时才需要 cam 提供开播状态、真实用户名和直连流名。
+      var fetched = camState.fetched || await camTask;
+      if (fetched) {
+        info = camInfoFromFetch(fetched, rawId);
+        assertPublicCam(info);
+        if (info.username && cacheKey(info.username) !== cacheKey(hintedName)) {
+          proxyQualities = await fetchProxyQualities(info.username, deadline);
+          if (proxyQualities.length) {
+            directState = newDirectState(info.streamName);
+            var retryGroups = await buildProxyGroups(
+              proxyQualities, info.playbackId, info.username, deadline, info.streamName, directState
+            );
+            if (retryGroups) return retryGroups;
+          }
+        }
+      } else {
+        // cam 超时不应阻断直连兜底：有用户名时仍可用它拼直连流名。
+        info = {
+          cam: {}, user: {}, status: "", isLive: true,
+          playbackId: numericId || hintedName,
+          username: hintedName,
+          streamName: hintedName
+        };
+      }
+      var prefetched = directState && directState.streamName === info.streamName && directState.task
+        ? directState.task
+        : undefined;
+      return await buildDirectGroups(info.streamName, info.playbackId, info.username, deadline, prefetched);
+    }
+
+    // 没有用户名缓存：cam 必需，拿到真实用户名后再请求代理清晰度。
+    var fetchedDirect = await camTask;
+    if (!fetchedDirect) throw camState.error || new Error("无法获取主播信息");
+    info = camInfoFromFetch(fetchedDirect, rawId);
+    assertPublicCam(info);
+    proxyQualities = await fetchProxyQualities(info.username, deadline);
+
+    directState = newDirectState(info.streamName);
+    if (proxyQualities.length) {
+      var groups = await buildProxyGroups(
+        proxyQualities, info.playbackId, info.username, deadline, info.streamName, directState
+      );
+      if (groups) return groups;
+    }
+    var directPrefetched = directState && directState.streamName === info.streamName && directState.task
+      ? directState.task
+      : undefined;
+    return await buildDirectGroups(info.streamName, info.playbackId, info.username, deadline, directPrefetched);
   }
 
   async function getPlayback(payload) {
@@ -1014,7 +1254,7 @@
     if (!roomKey) return await getPlaybackInternal(payload);
     // 短期缓存命中时直接返回，重进房间不再重复走 cam/清晰度/清单探测。
     var cached = readPlaybackCache(roomKey);
-    if (cached) return cached.groups;
+    if (cached) return applyCachedMeasurement(cached.groups);
     if (playbackInFlight[roomKey]) return await playbackInFlight[roomKey];
     var task = getPlaybackInternal(payload);
     playbackInFlight[roomKey] = task;
@@ -1076,7 +1316,9 @@
     // 刚解析完的地址仍在短缓存内：直接返回原选择，避免重连/重进时再等网络。
     var cached = readPlaybackCache(roomId);
     if (cached && Date.now() - cached.createdAt <= REFRESH_FAST_WINDOW_MS) {
-      var cachedCandidates = orderRefreshCandidates(flattenQualityGroups(cached.groups), context, quality);
+      var cachedCandidates = orderRefreshCandidates(
+        flattenQualityGroups(applyCachedMeasurement(cached.groups)), context, quality
+      );
       for (var c = 0; c < cachedCandidates.length; c++) {
         if (isUsablePlaybackUrl(cachedCandidates[c].url)) return cachedCandidates[c];
       }
