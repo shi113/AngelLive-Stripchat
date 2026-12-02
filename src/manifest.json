@@ -1,0 +1,28 @@
+{
+  "apiVersion": 1,
+  "changelog": [
+    "修复封面/头像协议相对地址（//）与非法分页参数（offset=NaN）导致的加载问题。",
+    "增强直播状态兼容：支持 1、\"1\" 与大小写不同的状态值，并兼容 data 数组形式的列表响应。",
+    "代理清晰度接口兼容 qualities 字段，移除冗余的最高清晰度扫描，并清理未使用代码。",
+    "新增 src 源码目录、离线测试与构建脚本；发布包与 plugins.json 的版本、sha256 自动校验。",
+    "不修改宿主接口、LiveQualityModel 字段与播放清单结构。",
+    "新增 Stripchat 官方风格品牌图标资源，适配 AngelLive iOS 配置卡片与平台列表。",
+    "补充 tv、live_card、pad_live_card 与 mini_live_card 图标资源命名，保持插件 ID community.stripchat 不变。",
+    "本版本仅增加图标资源，不修改主播列表、搜索、详情、收藏与 HLS 播放逻辑。",
+    "新增 refreshPlayback：播放地址失效时重新取流，并优先保持原先选择的线路与清晰度。",
+    "播放清单探测采用首个有效 CDN 返回策略，不再等待同组最慢线路完成。",
+    "代理签名清单增加过期时间校验，并关闭签名响应缓存，减少拿到过期播放地址的概率。",
+    "代理清晰度按分辨率排序并去重，同一分辨率只保留一个有效地址。",
+    "直连 HLS 探测超时缩短至 4.5 秒；代理清单请求超时缩短至 4 秒。",
+    "同一主播的并发播放请求共享一次取流任务，避免重复请求解析代理和 CDN。",
+    "增强 Master Playlist 行解析与子清单 URL 去重；保持 AngelLive LiveQualityModel 输出结构不变。"
+  ],
+  "displayName": "Stripchat",
+  "entry": "index.js",
+  "liveTypes": [
+    "stripchat"
+  ],
+  "platformDescription": "浏览公开主播、搜索、查看详情，并尝试 HLS 播放。",
+  "pluginId": "community.stripchat",
+  "version": "0.4.2"
+}

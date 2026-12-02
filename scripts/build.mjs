@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const SRC_DIR = join(ROOT, "src");
+const MANIFEST_PATH = join(SRC_DIR, "manifest.json");
+const PLUGINS_PATH = join(ROOT, "plugins.json");
+const PACKAGE_PATH = join(ROOT, "package.json");
+const RAW_BASE = "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main";
+const CHECK_ONLY = process.argv.includes("--check");
+
+function fail(message) {
+  console.error("build: " + message);
+  process.exit(1);
+}
+
+function readJSON(path) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    fail("无法读取 " + relative(ROOT, path) + ": " + error.message);
+  }
+}
+
+function writeJSON(path, value) {
+  writeFileSync(path, JSON.stringify(value, null, 2) + "\n");
+}
+
+function assert(condition, message) {
+  if (!condition) fail(message);
+}
+
+function listFiles(dir, base = dir) {
+  const files = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...listFiles(full, base));
+    } else if (entry.isFile()) {
+      const name = relative(base, full).split(sep).join("/");
+      const parts = name.split("/");
+      if (parts.indexOf(".DS_Store") >= 0 || parts.indexOf("__MACOSX") >= 0) continue;
+      files.push(name);
+    }
+  }
+  return files.sort();
+}
+
+function sha256(buffer) {
+  return createHash("sha256").update(buffer).digest("hex");
+}
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, Object.assign({ encoding: null }, options));
+  if (result.error) {
+    fail("无法运行 " + command + "（请先安装 zip/unzip）: " + result.error.message);
+  }
+  if (result.status !== 0) {
+    const stderr = result.stderr ? result.stderr.toString("utf8").trim() : "";
+    fail(command + " 执行失败" + (stderr ? ": " + stderr : ""));
+  }
+  return result.stdout;
+}
+
+function zipEntries(zipPath) {
+  const output = run("unzip", ["-Z1", zipPath], { encoding: "utf8" });
+  return output.trim().split(/\r?\n/).filter((name) => name && !name.endsWith("/")).sort();
+}
+
+function readZipEntry(zipPath, name) {
+  return run("unzip", ["-p", zipPath, name], { maxBuffer: 32 * 1024 * 1024 });
+}
+
+function validateManifest() {
+  assert(existsSync(MANIFEST_PATH), "缺少 src/manifest.json");
+  assert(existsSync(join(SRC_DIR, "index.js")), "缺少 src/index.js");
+  assert(existsSync(join(SRC_DIR, "README.md")), "缺少 src/README.md");
+  assert(existsSync(join(SRC_DIR, "assets")), "缺少 src/assets");
+
+  const manifest = readJSON(MANIFEST_PATH);
+  assert(manifest.apiVersion === 1, "manifest.apiVersion 必须为 1");
+  assert(typeof manifest.pluginId === "string" && manifest.pluginId, "manifest.pluginId 不能为空");
+  assert(manifest.entry === "index.js", "manifest.entry 必须为 index.js");
+  assert(/^\d+\.\d+\.\d+$/.test(manifest.version || ""), "manifest.version 必须为 x.y.z");
+  assert(Array.isArray(manifest.changelog) && manifest.changelog.length > 0, "manifest.changelog 不能为空");
+  assert(Array.isArray(manifest.liveTypes) && manifest.liveTypes.indexOf("stripchat") >= 0, "manifest.liveTypes 缺少 stripchat");
+  return manifest;
+}
+
+function expectedFiles() {
+  return listFiles(SRC_DIR);
+}
+
+function verifyZip(zipPath, manifest) {
+  assert(existsSync(zipPath), "发布包不存在: " + relative(ROOT, zipPath));
+
+  const expected = expectedFiles();
+  const actual = zipEntries(zipPath);
+  assert(JSON.stringify(actual) === JSON.stringify(expected), "发布包文件列表与 src 不一致\n期望: " + expected.join(", ") + "\n实际: " + actual.join(", "));
+
+  for (const name of expected) {
+    const source = readFileSync(join(SRC_DIR, name));
+    const packed = readZipEntry(zipPath, name);
+    assert(sha256(source) === sha256(packed), "发布包内容过期: " + name);
+  }
+
+  const packedManifest = JSON.parse(readZipEntry(zipPath, "manifest.json").toString("utf8"));
+  assert(packedManifest.version === manifest.version, "发布包 manifest 版本与 src 不一致");
+  assert(packedManifest.pluginId === manifest.pluginId, "发布包 manifest 插件 ID 与 src 不一致");
+}
+
+function verifyIndex(manifest, zipPath) {
+  const index = readJSON(PLUGINS_PATH);
+  assert(index.apiVersion === 1, "plugins.json apiVersion 必须为 1");
+  assert(Array.isArray(index.plugins), "plugins.json 缺少 plugins 数组");
+  assert(!Number.isNaN(Date.parse(index.generatedAt || "")), "plugins.json generatedAt 无效");
+
+  const matches = index.plugins.filter((item) => item.pluginId === manifest.pluginId);
+  assert(matches.length === 1, "plugins.json 中 " + manifest.pluginId + " 必须恰好出现一次");
+  const entry = matches[0];
+  const zipName = "stripchat-angellive-plugin-" + manifest.version + ".zip";
+
+  assert(entry.version === manifest.version, "plugins.json 版本未同步");
+  assert(entry.sha256 === sha256(readFileSync(zipPath)), "plugins.json sha256 与发布包不一致");
+  assert(JSON.stringify(entry.changelog) === JSON.stringify(manifest.changelog), "plugins.json changelog 未与 manifest 同步");
+  assert(entry.zipURL === RAW_BASE + "/" + zipName, "plugins.json zipURL 未指向当前版本");
+  assert(Array.isArray(entry.zipURLs), "plugins.json zipURLs 缺失");
+  assert(entry.zipURLs.indexOf(RAW_BASE + "/" + zipName) >= 0, "plugins.json zipURLs 缺少 raw 地址");
+  assert(entry.zipURLs.indexOf("https://ghfast.top/" + RAW_BASE + "/" + zipName) >= 0, "plugins.json zipURLs 缺少 ghfast 地址");
+
+  if (existsSync(PACKAGE_PATH)) {
+    const pkg = readJSON(PACKAGE_PATH);
+    assert(pkg.version === manifest.version, "package.json 版本未同步");
+  }
+
+  return entry;
+}
+
+function build(manifest) {
+  const zipName = "stripchat-angellive-plugin-" + manifest.version + ".zip";
+  const zipPath = join(ROOT, zipName);
+  rmSync(zipPath, { force: true });
+
+  const files = expectedFiles();
+  run("zip", ["-X", "-D", "-q", zipPath, ...files, "-x", "*.DS_Store", "__MACOSX/*"], { cwd: SRC_DIR, stdio: "inherit" });
+  verifyZip(zipPath, manifest);
+
+  const index = readJSON(PLUGINS_PATH);
+  const entry = index.plugins.find((item) => item.pluginId === manifest.pluginId);
+  assert(entry, "plugins.json 中找不到 " + manifest.pluginId);
+
+  entry.version = manifest.version;
+  entry.sha256 = sha256(readFileSync(zipPath));
+  entry.changelog = manifest.changelog;
+  entry.zipURL = RAW_BASE + "/" + zipName;
+  entry.zipURLs = [
+    "https://ghfast.top/" + entry.zipURL,
+    entry.zipURL
+  ];
+  index.generatedAt = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  writeJSON(PLUGINS_PATH, index);
+
+  if (existsSync(PACKAGE_PATH)) {
+    const pkg = readJSON(PACKAGE_PATH);
+    pkg.version = manifest.version;
+    writeJSON(PACKAGE_PATH, pkg);
+  }
+
+  verifyZip(zipPath, manifest);
+  verifyIndex(manifest, zipPath);
+  console.log("构建完成: " + zipName);
+  console.log("sha256: " + entry.sha256);
+  console.log("大小: " + statSync(zipPath).size + " bytes");
+}
+
+const manifest = validateManifest();
+const zipPath = join(ROOT, "stripchat-angellive-plugin-" + manifest.version + ".zip");
+
+if (CHECK_ONLY) {
+  verifyZip(zipPath, manifest);
+  const entry = verifyIndex(manifest, zipPath);
+  console.log("校验通过: " + entry.version + " " + entry.sha256);
+} else {
+  build(manifest);
+}

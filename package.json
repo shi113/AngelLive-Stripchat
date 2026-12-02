@@ -1,0 +1,15 @@
+{
+  "name": "angellive-stripchat-plugin",
+  "version": "0.4.2",
+  "private": true,
+  "type": "module",
+  "description": "AngelLive Stripchat plugin source, tests, and release packaging",
+  "scripts": {
+    "test": "node --test test/plugin.test.mjs",
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/build.mjs --check"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

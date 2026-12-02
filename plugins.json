@@ -1,9 +1,14 @@
 {
   "apiVersion": 1,
-  "generatedAt": "2026-11-20T00:00:00Z",
+  "generatedAt": "2026-12-02T18:38:36Z",
   "plugins": [
     {
       "changelog": [
+        "修复封面/头像协议相对地址（//）与非法分页参数（offset=NaN）导致的加载问题。",
+        "增强直播状态兼容：支持 1、\"1\" 与大小写不同的状态值，并兼容 data 数组形式的列表响应。",
+        "代理清晰度接口兼容 qualities 字段，移除冗余的最高清晰度扫描，并清理未使用代码。",
+        "新增 src 源码目录、离线测试与构建脚本；发布包与 plugins.json 的版本、sha256 自动校验。",
+        "不修改宿主接口、LiveQualityModel 字段与播放清单结构。",
         "新增 Stripchat 官方风格品牌图标资源，适配 AngelLive iOS 配置卡片与平台列表。",
         "补充 tv、live_card、pad_live_card 与 mini_live_card 图标资源命名，保持插件 ID community.stripchat 不变。",
         "本版本仅增加图标资源，不修改主播列表、搜索、详情、收藏与 HLS 播放逻辑。",
@@ -19,12 +24,12 @@
       "platformDescription": "浏览公开主播、搜索、查看详情，并尝试 HLS 播放。",
       "platformName": "Stripchat",
       "pluginId": "community.stripchat",
-      "sha256": "c9968ea34c89bd1da5ef665747eb42d30e4faa15c3e7c5b093636fae3a7b6fc8",
-      "version": "0.4.1",
-      "zipURL": "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.1.zip",
+      "sha256": "118b53c8840743fc2baf4d63d06ddd5abd7212b8c792b3c426fb58a327ac119f",
+      "version": "0.4.2",
+      "zipURL": "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.2.zip",
       "zipURLs": [
-        "https://ghfast.top/https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.1.zip",
-        "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.1.zip"
+        "https://ghfast.top/https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.2.zip",
+        "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.2.zip"
       ]
     }
   ]
