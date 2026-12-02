@@ -11,10 +11,8 @@
   var SEGMENT_PROBE_TIMEOUT_MS = 1200;
   var SEGMENT_PROBE_BYTES = 32768;
   var SLOW_PLAYLIST_MS = 800;
-  // 首次起播没有测速数据时最高只给 720p，避免一上来拉 1080p 造成缓冲。
-  var AUTO_FIRST_PLAY_MAX_QN = 720;
-  // 预留 40% 波动余量；网络抖动时宁可降一档，也不要把带宽吃满。
-  var BANDWIDTH_SAFETY_RATIO = 0.6;
+  // 预留 25% 波动余量；有实测数据时尽量选能稳定播放的最高档。
+  var BANDWIDTH_SAFETY_RATIO = 0.75;
   var CONSERVATIVE_KBPS = 2000;
   // 起播总预算：超过后返回当前最优候选，不再继续等待剩余探测。
   var PLAYBACK_BUDGET_MS = 5000;
@@ -42,6 +40,8 @@
   var qualitiesCache = Object.create(null);
   var qualitiesInFlight = Object.create(null);
   var measurementCache = Object.create(null);
+  var measurementTasks = Object.create(null);
+  var prewarmInFlight = Object.create(null);
 
   function text(v) {
     if (v === null || v === undefined) return "";
@@ -196,6 +196,49 @@
     return cacheKey(roomId) + "|qn:" + effectiveQn(quality);
   }
 
+  // 播放标识可能是数字房间 ID，也可能是用户名；两种键要读写同一份测速结果。
+  function measurementAliases(ids) {
+    var aliases = [];
+    function add(value) {
+      var key = cacheKey(value);
+      if (key && aliases.indexOf(key) < 0) aliases.push(key);
+    }
+    for (var i = 0; i < ids.length; i++) {
+      var id = text(ids[i]).trim();
+      if (!id) continue;
+      add(id);
+      var name = cachedRoomName(id);
+      if (name) add(name);
+      var numeric = cachedRoomId(id);
+      if (numeric) add(numeric);
+    }
+    return aliases;
+  }
+
+  function measurementKeysFor(ids, quality) {
+    var aliases = measurementAliases(ids);
+    var keys = [];
+    for (var i = 0; i < aliases.length; i++) {
+      keys.push(measurementCacheKey(aliases[i], quality));
+    }
+    return keys;
+  }
+
+  function readMeasurementCacheFor(ids, quality) {
+    var keys = measurementKeysFor(ids, quality);
+    for (var i = 0; i < keys.length; i++) {
+      var sample = readMeasurementCache(keys[i]);
+      if (sample) return sample;
+    }
+    return null;
+  }
+
+  function writeMeasurementCacheFor(ids, quality, sample) {
+    if (!sample) return;
+    var keys = measurementKeysFor(ids, quality);
+    for (var i = 0; i < keys.length; i++) writeMeasurementCache(keys[i], sample);
+  }
+
   function readMeasurementCache(key) {
     return readCache(measurementCache, key);
   }
@@ -207,10 +250,30 @@
     writeCache(measurementCache, key, value, MEASUREMENT_CACHE_TTL_MS);
   }
 
-  function scheduleMeasurement(key, selected) {
-    measurePlaybackThroughput(selected).then(function (sample) {
-      writeMeasurementCache(key, sample);
-    }).catch(function () {});
+  function measurementTaskKey(ids, quality) {
+    var aliases = measurementAliases(ids);
+    return (aliases.length ? aliases.sort().join("|") : "unknown") + "|qn:" + effectiveQn(quality);
+  }
+
+  // 同一房间同一档位只跑一次测速，预热与起播的探测不会重复。
+  function measureRoomThroughput(ids, selected) {
+    var key = measurementTaskKey(ids, selected.quality);
+    if (measurementTasks[key]) return measurementTasks[key];
+    var task = measurePlaybackThroughput(selected).then(function (sample) {
+      if (sample) writeMeasurementCacheFor(ids, selected.quality, sample);
+      return sample;
+    }).catch(function () {
+      return null;
+    }).then(function (sample) {
+      if (measurementTasks[key] === task) delete measurementTasks[key];
+      return sample;
+    });
+    measurementTasks[key] = task;
+    return task;
+  }
+
+  function scheduleMeasurement(ids, selected) {
+    measureRoomThroughput(ids, selected).catch(function () {});
   }
 
   function absUrl(u) {
@@ -425,7 +488,7 @@
     }
   }
 
-  async function getModelDetail(idOrName) {
+  async function getModelDetail(idOrName, skipPrewarm) {
     var fetched = await fetchCam(idOrName);
     var cam = (fetched.data && fetched.data.cam) || {};
     var user = extractUser(fetched.data);
@@ -445,8 +508,9 @@
     rememberRoomName(room.roomId, room.userName);
     rememberRoomName(room.userName, room.userName);
     rememberRoomId(room.userName, room.roomId);
-    // 详情页通常紧挨着播放请求：直播中才预热代理清晰度，点播放时可直接命中。
-    if (room.liveState === "1") prewarmProxyQualities(room.userName);
+    // 详情页通常紧挨着播放请求：直播中预热清晰度并采样最高档吞吐。
+    // 直播状态轮询也会走这里，跳过预热避免周期性重复消耗流量。
+    if (!skipPrewarm && room.liveState === "1") prewarmRoomPlayback(room.userName, room.roomId);
     return room;
   }
 
@@ -703,7 +767,7 @@
     return qn >= 720 || qn === 0;
   }
 
-  // 预留 35% 波动余量，选满足估算码率的最高档；全都超预算时退回最低档。
+  // 预留 25% 波动余量，选满足估算码率的最高档；全都超预算时退回最低档。
   function chooseSustainableQuality(qualities, startIndex, measurement) {
     var budget = measurement.kbps * BANDWIDTH_SAFETY_RATIO;
     for (var i = startIndex; i < qualities.length; i++) {
@@ -715,15 +779,6 @@
   function chooseConservativeQuality(qualities, startIndex) {
     for (var i = startIndex; i < qualities.length; i++) {
       if (estimateBitrateKbps(qualities[i]) <= CONSERVATIVE_KBPS) return qualities[i];
-    }
-    return qualities[qualities.length - 1];
-  }
-
-  // 没有测速数据时先给 720p 及以下，避免首次起播就拉最高档导致持续缓冲。
-  function chooseInitialQuality(qualities, startIndex) {
-    for (var i = startIndex; i < qualities.length; i++) {
-      var qn = effectiveQn(qualities[i]);
-      if (!qn || qn <= AUTO_FIRST_PLAY_MAX_QN) return qualities[i];
     }
     return qualities[qualities.length - 1];
   }
@@ -745,7 +800,7 @@
       }
     }
     if (!auto || !explicit.length) return groups;
-    var sample = readMeasurementCache(measurementCacheKey(auto.roomId, explicit[0]));
+    var sample = readMeasurementCacheFor([auto.roomId], explicit[0]);
     if (!sample) return groups;
     var chosen = null;
     if (sample.kbps) {
@@ -819,7 +874,10 @@
   }
 
   async function getLiveState(payload) {
-    var room = await getRoomDetail(payload || {});
+    var room = await getModelDetail(
+      payload && (payload.roomId || payload.userId || payload.userName || payload.username || ""),
+      true
+    );
     return { liveState: room.liveState, room: room };
   }
 
@@ -951,10 +1009,36 @@
   }
 
   // 详情页预取，不阻塞界面；失败就当作没预热。
-  function prewarmProxyQualities(username) {
+  // 先拿清晰度，再在后台测最高档首片吞吐，点播放时可直接按实测结果选 1080p 或降档。
+  function prewarmRoomPlayback(username, roomId) {
     var name = text(username).trim();
-    if (!name || readQualitiesCache(name) || qualitiesInFlight[cacheKey(name)]) return;
-    fetchProxyQualities(name, Date.now() + PLAYBACK_BUDGET_MS).catch(function () {});
+    if (!name) return;
+    var key = cacheKey(roomId || name);
+    if (!key || prewarmInFlight[key]) return;
+    var ids = [roomId, name];
+    var task = (async function () {
+      try {
+        var list = await fetchProxyQualities(name, Date.now() + PLAYBACK_BUDGET_MS);
+        if (!list.length) return;
+        var top = list[0];
+        if (!shouldMeasurePlayback(top) || readMeasurementCacheFor(ids, top)) return;
+        var timeout = boundedTimeout(PROXY_PROBE_TIMEOUT_MS, Date.now() + PLAYBACK_BUDGET_MS);
+        if (timeout <= 0) return;
+        var probe = await inspectPlaylist(top.url, timeout);
+        if (!probe || !probe.body) return;
+        // 探测清单期间起播可能已经完成测速，避免重复拉分片。
+        if (readMeasurementCacheFor(ids, top)) return;
+        await measureRoomThroughput(ids, {
+          quality: top,
+          body: probe.body,
+          elapsedMs: probe.elapsedMs
+        });
+      } catch (e) {}
+    })();
+    prewarmInFlight[key] = task;
+    task.then(function () {
+      if (prewarmInFlight[key] === task) delete prewarmInFlight[key];
+    });
   }
 
   // 0.3.1 已验证的 LiveQualityModel 形态，保持不变
@@ -1038,10 +1122,9 @@
         // 清单本身已经慢，直接降档，不再追加测速。
         playQuality = chooseConservativeQuality(proxyQualities, bestIndex);
       } else {
-        var mKey = measurementCacheKey(playbackId, bestProxy);
-        var cachedMeasurement = readMeasurementCache(mKey);
+        var cachedMeasurement = readMeasurementCacheFor([playbackId, username], bestProxy);
         if (cachedMeasurement && cachedMeasurement.kbps) {
-          // 重进/刷新时复用之前的测速结果，选可持续的最高档。
+          // 详情预热或上次起播的测速结果：直接选可持续的最高档。
           playQuality = chooseSustainableQuality(proxyQualities, bestIndex, cachedMeasurement);
         } else if (cachedMeasurement &&
                    cachedMeasurement.elapsedMs >= SEGMENT_PROBE_TIMEOUT_MS * 0.8) {
@@ -1051,10 +1134,11 @@
           if (!cachedMeasurement && shouldMeasurePlayback(bestProxy) &&
               boundedTimeout(SEGMENT_PROBE_TIMEOUT_MS, deadline) > 200) {
             // 后台测速，不阻塞本次返回；结果供刷新/重进复用。
-            scheduleMeasurement(mKey, selected);
+            scheduleMeasurement([playbackId, username], selected);
           }
-          // 没有可信测速数据时首次起播先给 720p 及以下，避免一上来拉 1080p。
-          playQuality = chooseInitialQuality(proxyQualities, bestIndex);
+          // 没有测速数据时看清单 TTFB：非慢网直接给首个可达档（通常 1080p），
+          // 只有明显慢的清单才降档，不再一刀切先给 720p。
+          playQuality = bestProxy;
         }
       }
     }
