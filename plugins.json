@@ -1,9 +1,15 @@
 {
   "apiVersion": 1,
-  "generatedAt": "2026-12-02T19:27:27Z",
+  "generatedAt": "2026-12-02T19:41:09Z",
   "plugins": [
     {
       "changelog": [
+        "起播增加 5 秒总预算：cam 与代理清晰度并行请求，预算耗尽立即返回当前最优候选，不再串行等待所有探测。",
+        "主播列表与房间详情缓存主播 ID 与用户名，播放时可提前并行拉取代理清晰度；已有用户名时 cam 最多等待 1.5 秒。",
+        "新增 20 秒播放结果缓存与 5 秒刷新快速窗口：重进房间或刷新时直接复用有效签名地址，减少重复请求。",
+        "0.4.4 的首片测速改为后台执行，不阻塞首次返回；测速结果缓存 60 秒，刷新/重进时再用于弱网降档。",
+        "代理档位探测改为取最先成功的线路，避免按数组顺序等待较慢档位；预算耗尽时返回最高档候选先交给播放器。",
+        "缓存只保存已验证可达的地址，并校验签名有效期；未验证候选不进入缓存。",
         "默认档在确认清单可达后测速首个分片的 32KB，按实测吞吐与 35% 余量选择可持续清晰度，避免默认拉最高档导致持续缓冲。",
         "清单响应超过 1 秒或分片测速接近 1.2 秒超时时保守降档；测速快速失败不误判，维持原档位。",
         "仅对 720p 及以上档位测速，低于 720p 直接起播；自动档降档后仍保留可达档位供手动选择。",
@@ -34,12 +40,12 @@
       "platformDescription": "浏览公开主播、搜索、查看详情，并尝试 HLS 播放。",
       "platformName": "Stripchat",
       "pluginId": "community.stripchat",
-      "sha256": "2bfa0b6690376dc2c96f9892e6105be512233038df1ce6e90f4fb5961d112fb0",
-      "version": "0.4.4",
-      "zipURL": "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.4.zip",
+      "sha256": "e8511c62abebc1d262a703051ecc565a373bf31bdffb4e1db3031ca067f32653",
+      "version": "0.4.5",
+      "zipURL": "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.5.zip",
       "zipURLs": [
-        "https://ghfast.top/https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.4.zip",
-        "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.4.zip"
+        "https://ghfast.top/https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.5.zip",
+        "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.5.zip"
       ]
     }
   ]
