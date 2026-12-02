@@ -2,7 +2,7 @@
 
 一个在 AngelLive 上播放 Stripchat 直播的插件。主播列表、搜索、详情、直播状态与 HLS 播放均通过 AngelLive 插件接口提供。
 
-订阅地址：https://ghfast.top/https://raw.githubusercontent.com/shi113/AngelLive-Plugins/main/plugins.json
+订阅地址：https://ghfast.top/https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/plugins.json
 
 ## 目录结构
 
@@ -30,7 +30,7 @@ npm run check     # 校验现有 zip 与 src、plugins.json 的版本和 sha256 
 2. 更新 `src/manifest.json` 的 `version` 和 `changelog`。
 3. 执行 `npm test && npm run build`。
 4. 提交 `src/`、新生成的 zip 和 `plugins.json`（旧版本 zip 按仓库惯例删除）。
-5. 如果订阅入口仍指向 `shi113/AngelLive-Plugins`，需同步该仓库的 `plugins.json`（内容与本仓库一致）。
+5. 订阅索引为仓库根目录的 `plugins.json`，构建脚本会自动同步版本、sha256 与下载地址，随发布一并提交。
 
 构建脚本会拒绝版本、changelog 或 sha256 不一致的索引，避免发布包和订阅信息漂移。
 
