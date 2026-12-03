@@ -9,11 +9,21 @@
   var FALLBACK_QN_BASE = 9000;
   var PROXY_PROBE_TIMEOUT_MS = 2500;
   var SEGMENT_PROBE_TIMEOUT_MS = 1200;
-  var SEGMENT_PROBE_BYTES = 32768;
+  // 单次采样 64KB、连续两次取较差值：32KB 只能测到 TCP 突发速度，容易高估。
+  var SEGMENT_PROBE_BYTES = 65536;
+  var SEGMENT_PROBE_SAMPLES = 2;
   var SLOW_PLAYLIST_MS = 800;
-  // 预留 25% 波动余量；有实测数据时尽量选能稳定播放的最高档。
-  var BANDWIDTH_SAFETY_RATIO = 0.75;
+  // 播放稳定性优先：常规档要求实测吞吐约为估算码率的 1.7 倍，
+  // 最高档再留一倍余量，宁可低一档也不持续缓冲。
+  var BANDWIDTH_SAFETY_RATIO = 0.6;
+  var TOP_TIER_SAFETY_RATIO = 0.5;
   var CONSERVATIVE_KBPS = 2000;
+  // 完全没有测速数据时最多给到约 720p 档，避免默认拉最高档后一直等缓冲。
+  var NO_DATA_MAX_KBPS = 3000;
+  // 同一房间最近选过的档位记忆：短时间内不升档，避免播放中途跳档。
+  var QUALITY_MEMORY_TTL_MS = 300000;
+  // 起播后这段时间内不再启动预热/测速探测，避免和播放器抢带宽。
+  var PREWARM_QUIET_MS = 8000;
   // 起播总预算：超过后返回当前最优候选，不再继续等待剩余探测。
   var PLAYBACK_BUDGET_MS = 5000;
   var PLAYBACK_CAM_TIMEOUT_MS = 3000;
@@ -41,7 +51,9 @@
   var qualitiesInFlight = Object.create(null);
   var measurementCache = Object.create(null);
   var measurementTasks = Object.create(null);
+  var qualityMemory = Object.create(null);
   var prewarmInFlight = Object.create(null);
+  var lastPlaybackRequestAt = 0;
 
   function text(v) {
     if (v === null || v === undefined) return "";
@@ -245,7 +257,7 @@
 
   function writeMeasurementCache(key, sample) {
     if (!sample) return;
-    var value = { elapsedMs: Math.max(1, Number(sample.elapsedMs) || 1) };
+    var value = { elapsedMs: Math.max(1, Number(sample.elapsedMs) || 1), at: Date.now() };
     if (sample.kbps) value.kbps = sample.kbps;
     writeCache(measurementCache, key, value, MEASUREMENT_CACHE_TTL_MS);
   }
@@ -272,8 +284,55 @@
     return task;
   }
 
-  function scheduleMeasurement(ids, selected) {
-    measureRoomThroughput(ids, selected).catch(function () {});
+  function notePlaybackRequest() {
+    lastPlaybackRequestAt = Date.now();
+  }
+
+  function playbackRequestRecent() {
+    return lastPlaybackRequestAt > 0 && Date.now() - lastPlaybackRequestAt < PREWARM_QUIET_MS;
+  }
+
+  // 房间最近一次实际下发/播放的档位。用于避免刷新与重进时来回跳档：
+  // 有测速数据时只允许降档，没数据时沿用记忆档位，而不是回到默认档。
+  function readQualityMemoryFor(ids) {
+    var aliases = measurementAliases(ids);
+    var newest = null;
+    for (var i = 0; i < aliases.length; i++) {
+      var entry = readCache(qualityMemory, aliases[i]);
+      if (!entry || !entry.qn) continue;
+      if (!newest || (Number(entry.at) || 0) > (Number(newest.at) || 0)) newest = entry;
+    }
+    return newest;
+  }
+
+  function writeQualityMemoryFor(ids, qn, measured) {
+    var value = Number(qn) || 0;
+    if (!value) return;
+    var aliases = measurementAliases(ids);
+    var entry = { qn: value, measured: !!measured, at: Date.now() };
+    for (var i = 0; i < aliases.length; i++) {
+      writeCache(qualityMemory, aliases[i], entry, QUALITY_MEMORY_TTL_MS);
+    }
+  }
+
+  function qualityConcreteQn(quality) {
+    var context = quality && quality.requestContext;
+    if (context && context.resolvedQn !== undefined && context.resolvedQn !== null) {
+      return Number(context.resolvedQn) || 0;
+    }
+    return effectiveQn(quality);
+  }
+
+  function qualityAtOrBelow(qualities, startIndex, qn) {
+    var wanted = Number(qn) || 0;
+    if (!wanted) return null;
+    var best = null;
+    for (var i = Math.max(0, Number(startIndex) || 0); i < qualities.length; i++) {
+      var candidateQn = effectiveQn(qualities[i]);
+      if (!candidateQn || candidateQn > wanted) continue;
+      if (!best || candidateQn > effectiveQn(best)) best = qualities[i];
+    }
+    return best;
   }
 
   function absUrl(u) {
@@ -674,8 +733,10 @@
     return null;
   }
 
-  function firstMediaSegment(playlistText, playlistUrl) {
-    if (!playlistText) return "";
+  function mediaSegmentUrls(playlistText, playlistUrl, limit) {
+    var urls = [];
+    if (!playlistText) return urls;
+    var max = Math.max(1, Number(limit) || 1);
     var lines = text(playlistText).replace(/^\uFEFF/, "").split(/\r?\n/);
     var expectSegment = false;
     for (var i = 0; i < lines.length; i++) {
@@ -683,9 +744,12 @@
       if (!line) continue;
       if (line.indexOf("#EXTINF:") === 0) { expectSegment = true; continue; }
       if (line.charAt(0) === "#") continue;
-      if (expectSegment) return resolvePlaylistUrl(playlistUrl, line);
+      if (!expectSegment) continue;
+      urls.push(resolvePlaylistUrl(playlistUrl, line));
+      expectSegment = false;
+      if (urls.length >= max) break;
     }
-    return "";
+    return urls;
   }
 
   function base64ByteLength(value) {
@@ -696,9 +760,9 @@
     return Math.floor(value.length * 3 / 4) - padding;
   }
 
-  // 只拉取首个分片的 32KB，用实际耗时估算可持续吞吐；
-  // 用 Range 限制探测流量，避免为了测速把整段视频先下载一遍。
-  async function requestSegmentSample(url) {
+  // 用 Range 只拉取分片前 64KB，避免为了测速把整段视频下载一遍。
+  async function requestSegmentSample(url, byteCount) {
+    var wantBytes = Math.max(1024, Number(byteCount) || SEGMENT_PROBE_BYTES);
     var started = Date.now();
     var response = await Host.http.request({
       url: url,
@@ -709,7 +773,7 @@
       headers: {
         "Accept": "*/*",
         "Accept-Encoding": "identity",
-        "Range": "bytes=0-" + (SEGMENT_PROBE_BYTES - 1),
+        "Range": "bytes=0-" + (wantBytes - 1),
         "Referer": REFERER,
         "Origin": "https://stripchat.com",
         "User-Agent": UA
@@ -729,17 +793,27 @@
     return { bytes: bytes, elapsedMs: elapsed, kbps: bytes * 8 / elapsed };
   }
 
+  // 连续采样两个分片各 64KB，取较差的一次估算吞吐：
+  // 32KB 单次采样经常只是 TCP 突发速度，按它选档会在播放中持续缓冲。
   async function measurePlaybackThroughput(selected) {
-    var segmentUrl = firstMediaSegment(selected.body, selected.quality.url);
-    if (!segmentUrl) return null;
+    var segmentUrls = mediaSegmentUrls(selected.body, selected.quality.url, SEGMENT_PROBE_SAMPLES);
+    if (!segmentUrls.length) return null;
     var started = Date.now();
-    try {
-      var sample = await requestSegmentSample(segmentUrl);
-      if (sample) return sample;
-      return { elapsedMs: Math.max(1, Date.now() - started) };
-    } catch (e) {
-      return { elapsedMs: Math.max(1, Date.now() - started) };
+    var worst = null;
+    var slowestElapsed = 1;
+    for (var i = 0; i < segmentUrls.length; i++) {
+      var sample = null;
+      try {
+        sample = await requestSegmentSample(segmentUrls[i], SEGMENT_PROBE_BYTES);
+      } catch (e) {
+        sample = null;
+      }
+      if (!sample) break;
+      slowestElapsed = Math.max(slowestElapsed, Number(sample.elapsedMs) || 1);
+      if (!worst || sample.kbps < worst.kbps) worst = sample;
     }
+    if (!worst) return { elapsedMs: Math.max(1, Date.now() - started) };
+    return { elapsedMs: slowestElapsed, kbps: worst.kbps };
   }
 
   function effectiveQn(quality) {
@@ -767,11 +841,13 @@
     return qn >= 720 || qn === 0;
   }
 
-  // 预留 25% 波动余量，选满足估算码率的最高档；全都超预算时退回最低档。
+  // 播放稳定性优先：最高档要求两倍余量，其余档要求约 1.7 倍余量；
+  // 全都超预算时退回最低档，而不是把明显撑不住的档位交给播放器。
   function chooseSustainableQuality(qualities, startIndex, measurement) {
-    var budget = measurement.kbps * BANDWIDTH_SAFETY_RATIO;
+    var kbps = Number(measurement && measurement.kbps) || 0;
     for (var i = startIndex; i < qualities.length; i++) {
-      if (estimateBitrateKbps(qualities[i]) <= budget) return qualities[i];
+      var ratio = i === startIndex ? TOP_TIER_SAFETY_RATIO : BANDWIDTH_SAFETY_RATIO;
+      if (estimateBitrateKbps(qualities[i]) <= kbps * ratio) return qualities[i];
     }
     return qualities[qualities.length - 1];
   }
@@ -783,33 +859,52 @@
     return qualities[qualities.length - 1];
   }
 
-  // 把后台测速结果应用到已缓存的播放结果：重进/刷新时无需重新探测也能降档。
-  function applyCachedMeasurement(groups) {
-    if (!groups || !groups.length) return groups;
-    // 直连回退的自动档是 master，不能拿代理测速结果替换成未验证的子清单。
-    if (text(groups[0] && groups[0].cdn) !== "proxy") return groups;
-    var auto = null;
-    var explicit = [];
-    for (var i = 0; i < groups.length; i++) {
-      var list = groups[i] && groups[i].qualitys || [];
-      for (var j = 0; j < list.length; j++) {
-        var item = list[j];
-        if (!item) continue;
-        if (Number(item.qn) === AUTO_QN || text(item.requestContext && item.requestContext.tier) === "auto") auto = item;
-        else explicit.push(item);
+  // 没有可用测速数据时按 720p 级别的估算码率封顶，避免默认拉最高档后持续缓冲；
+  // 整个列表都高于该码率时只能使用首个可达档。
+  function chooseDefaultQuality(qualities, startIndex) {
+    for (var i = startIndex; i < qualities.length; i++) {
+      if (estimateBitrateKbps(qualities[i]) <= NO_DATA_MAX_KBPS) return qualities[i];
+    }
+    return qualities[startIndex] || qualities[qualities.length - 1];
+  }
+
+  function chooseStableQuality(qualities, startIndex, measurement) {
+    if (measurement) {
+      if (measurement.kbps) return chooseSustainableQuality(qualities, startIndex, measurement);
+      if (measurement.elapsedMs >= SEGMENT_PROBE_TIMEOUT_MS * 0.8) {
+        return chooseConservativeQuality(qualities, startIndex);
       }
     }
-    if (!auto || !explicit.length) return groups;
-    var sample = readMeasurementCacheFor([auto.roomId], explicit[0]);
-    if (!sample) return groups;
-    var chosen = null;
-    if (sample.kbps) {
-      chosen = chooseSustainableQuality(explicit, 0, sample);
-    } else if (sample.elapsedMs >= SEGMENT_PROBE_TIMEOUT_MS * 0.8) {
-      chosen = chooseConservativeQuality(explicit, 0);
+    return chooseDefaultQuality(qualities, startIndex);
+  }
+
+  function measurementHasData(measurement) {
+    if (!measurement) return false;
+    return !!measurement.kbps || measurement.elapsedMs >= SEGMENT_PROBE_TIMEOUT_MS * 0.8;
+  }
+
+  // 结合房间最近档位保证"有信号只降不升、没信号不改档"：
+  // 回退到缓存/刷新时不会因为测速缓存过期又跳回默认档或更高档。
+  function applyQualityMemory(qualities, startIndex, playQuality, ids, measurement, hasSignal) {
+    var memory = readQualityMemoryFor(ids);
+    var chosenQn = effectiveQn(playQuality) || 0;
+    if (memory && memory.qn) {
+      var rememberedTier = qualityAtOrBelow(qualities, startIndex, memory.qn);
+      var capped = false;
+      if (!hasSignal) {
+        capped = true;
+      } else if (chosenQn > memory.qn) {
+        var freshSample = Number(measurement && measurement.at) > Number(memory.at);
+        capped = !!memory.measured || !freshSample;
+      }
+      if (capped && rememberedTier) {
+        playQuality = rememberedTier;
+        chosenQn = effectiveQn(playQuality) || chosenQn;
+      }
     }
-    if (chosen && chosen.url) auto.url = chosen.url;
-    return groups;
+    var measuredNow = !!hasSignal || (memory ? !!memory.measured : false);
+    writeQualityMemoryFor(ids, chosenQn, measuredNow);
+    return playQuality;
   }
 
   async function getCategories() {
@@ -1009,7 +1104,8 @@
   }
 
   // 详情页预取，不阻塞界面；失败就当作没预热。
-  // 先拿清晰度，再在后台测最高档首片吞吐，点播放时可直接按实测结果选 1080p 或降档。
+  // 先拿清晰度，再在后台采样最高档分片吞吐，点播放时可直接按实测结果选档。
+  // 一旦开始起播就停止剩余探测，避免预热请求和播放器抢带宽。
   function prewarmRoomPlayback(username, roomId) {
     var name = text(username).trim();
     if (!name) return;
@@ -1019,14 +1115,15 @@
     var task = (async function () {
       try {
         var list = await fetchProxyQualities(name, Date.now() + PLAYBACK_BUDGET_MS);
-        if (!list.length) return;
+        if (!list.length || playbackRequestRecent()) return;
         var top = list[0];
         if (!shouldMeasurePlayback(top) || readMeasurementCacheFor(ids, top)) return;
+        if (playbackRequestRecent()) return;
         var timeout = boundedTimeout(PROXY_PROBE_TIMEOUT_MS, Date.now() + PLAYBACK_BUDGET_MS);
         if (timeout <= 0) return;
         var probe = await inspectPlaylist(top.url, timeout);
-        if (!probe || !probe.body) return;
-        // 探测清单期间起播可能已经完成测速，避免重复拉分片。
+        if (!probe || !probe.body || playbackRequestRecent()) return;
+        // 探测清单期间可能已经完成测速/开始播放，避免重复探测或抢带宽。
         if (readMeasurementCacheFor(ids, top)) return;
         await measureRoomThroughput(ids, {
           quality: top,
@@ -1042,7 +1139,7 @@
   }
 
   // 0.3.1 已验证的 LiveQualityModel 形态，保持不变
-  function makeQuality(roomId, title, qn, url, headers, source, tier) {
+  function makeQuality(roomId, title, qn, url, headers, source, tier, resolvedQn) {
     return {
       roomId: text(roomId),
       title: title,
@@ -1052,11 +1149,13 @@
       liveType: "stripchat",
       userAgent: UA,
       headers: headers,
-      // refreshPlayback 用稳定标识找回用户原先选择的线路/清晰度。
+      // refreshPlayback 用稳定标识找回用户原先选择的线路/清晰度；
+      // resolvedQn 记录自动档实际落到的分辨率，刷新时据此保持同档，避免中途跳档。
       requestContext: {
         roomId: text(roomId),
         source: text(source),
-        tier: text(tier)
+        tier: text(tier),
+        resolvedQn: Number(resolvedQn) || 0
       },
       playbackHints: {
         streamFormat: "hlsLive",
@@ -1118,47 +1217,45 @@
 
     // 只有拿到清单正文才需要选档；预算耗尽时的未验证候选直接先交给播放器。
     if (selected.body) {
-      if (selected.elapsedMs >= SLOW_PLAYLIST_MS) {
+      var ids = [playbackId, username];
+      var cachedMeasurement = readMeasurementCacheFor(ids, bestProxy);
+      var slowPlaylist = selected.elapsedMs >= SLOW_PLAYLIST_MS;
+      if (slowPlaylist) {
         // 清单本身已经慢，直接降档，不再追加测速。
         playQuality = chooseConservativeQuality(proxyQualities, bestIndex);
       } else {
-        var cachedMeasurement = readMeasurementCacheFor([playbackId, username], bestProxy);
-        if (cachedMeasurement && cachedMeasurement.kbps) {
-          // 详情预热或上次起播的测速结果：直接选可持续的最高档。
-          playQuality = chooseSustainableQuality(proxyQualities, bestIndex, cachedMeasurement);
-        } else if (cachedMeasurement &&
-                   cachedMeasurement.elapsedMs >= SEGMENT_PROBE_TIMEOUT_MS * 0.8) {
-          // 测速接近超时，按弱网处理。
-          playQuality = chooseConservativeQuality(proxyQualities, bestIndex);
-        } else {
-          if (!cachedMeasurement && shouldMeasurePlayback(bestProxy) &&
-              boundedTimeout(SEGMENT_PROBE_TIMEOUT_MS, deadline) > 200) {
-            // 后台测速，不阻塞本次返回；结果供刷新/重进复用。
-            scheduleMeasurement([playbackId, username], selected);
-          }
-          // 没有测速数据时看清单 TTFB：非慢网直接给首个可达档（通常 1080p），
-          // 只有明显慢的清单才降档，不再一刀切先给 720p。
-          playQuality = bestProxy;
-        }
+        // 起播阶段不再发起测速：分片探测会和播放器首缓冲抢带宽。
+        // 测速只来自详情页预热，起播直接复用其结果。
+        playQuality = chooseStableQuality(proxyQualities, bestIndex, cachedMeasurement);
       }
+      playQuality = applyQualityMemory(
+        proxyQualities, bestIndex, playQuality, ids,
+        slowPlaylist ? null : cachedMeasurement,
+        slowPlaylist || measurementHasData(cachedMeasurement)
+      );
     }
 
     var headers = playbackHeaders();
     var qualities = [];
     // 0.3.3: 自动档直接走可达的代理清单，不再经过 master
     // （master 多一跳，直播分片 2 秒一滑，播放器拿到第一片时已过期，卡在「正在连接」）
-    qualities.push(makeQuality(playbackId, "自动", AUTO_QN, playQuality.url, headers, "proxy", "auto"));
+    qualities.push(makeQuality(
+      playbackId, "自动", AUTO_QN, playQuality.url, headers, "proxy", "auto",
+      effectiveQn(playQuality)
+    ));
     // 只保留首个可达档位及其后的档位，避免把已确认失效的更高档继续展示。
     for (var p = bestIndex; p < proxyQualities.length; p++) {
       var pq = proxyQualities[p];
+      var tierQn = pq.qn || (FALLBACK_QN_BASE - p);
       qualities.push(makeQuality(
         playbackId,
         pq.title || (pq.qn ? pq.qn + "p" : "清晰度"),
-        pq.qn || (FALLBACK_QN_BASE - p),
+        tierQn,
         pq.url,
         headers,
         "proxy",
-        "qn:" + text(pq.qn || (FALLBACK_QN_BASE - p))
+        "qn:" + text(tierQn),
+        tierQn
       ));
     }
     var groups = [{
@@ -1190,20 +1287,22 @@
 
     // 直连只有 master 是已验证的，自动档保留 master 作为兜底；
     // 代理路径已经直接返回具体档位的 media playlist，不需要再经过 master。
-    directQualities.push(makeQuality(playbackId, "自动", AUTO_QN, masterUrl, headers, "direct", "auto"));
+    directQualities.push(makeQuality(playbackId, "自动", AUTO_QN, masterUrl, headers, "direct", "auto", 0));
 
     for (var q = 0; q < parsed.length; q++) {
       var item = parsed[q];
       // 过滤明显无效/重复
       if (!item.url) continue;
+      var itemQn = item.qn || (FALLBACK_QN_BASE - q);
       directQualities.push(makeQuality(
         playbackId,
         item.title || (item.qn ? item.qn + "p" : "清晰度"),
-        item.qn || (FALLBACK_QN_BASE - q),
+        itemQn,
         item.url,
         headers,
         "direct",
-        "qn:" + text(item.qn || (FALLBACK_QN_BASE - q))
+        "qn:" + text(itemQn),
+        itemQn
       ));
     }
 
@@ -1224,6 +1323,7 @@
     payload = payload || {};
     var idOrName = payload.roomId || payload.userId || payload.userName || payload.username || "";
     if (!idOrName) Host.raise("UPSTREAM", "缺少主播标识");
+    notePlaybackRequest();
     var deadline = Date.now() + PLAYBACK_BUDGET_MS;
 
     // 用户名来源优先级：房间标识本身 > 房间 ID 对应的用户名缓存 > 调用方参数。
@@ -1338,7 +1438,7 @@
     if (!roomKey) return await getPlaybackInternal(payload);
     // 短期缓存命中时直接返回，重进房间不再重复走 cam/清晰度/清单探测。
     var cached = readPlaybackCache(roomKey);
-    if (cached) return applyCachedMeasurement(cached.groups);
+    if (cached) return cached.groups;
     if (playbackInFlight[roomKey]) return await playbackInFlight[roomKey];
     var task = getPlaybackInternal(payload);
     playbackInFlight[roomKey] = task;
@@ -1358,30 +1458,66 @@
     return available;
   }
 
-  // 按用户原先选择排序刷新候选：同线路同档位优先，其次同 qn，再同线路，最后兜底。
+  // 按当前播放的清晰度排序刷新候选：先同线路同档，再同线路更低档，
+  // 最后才允许其他候选。刷新时优先保持分辨率、不升档，避免播放中途跳档。
   function orderRefreshCandidates(available, context, quality) {
     var wantedSource = text(context.source);
     var wantedTier = text(context.tier);
-    var wantedQn = Number(quality.qn) || 0;
+    var wantedUrl = text(quality && quality.url);
+    var wantedQn = context.resolvedQn !== undefined && context.resolvedQn !== null
+      ? Number(context.resolvedQn) || 0
+      : effectiveQn(quality);
     var ordered = [];
     function add(item) {
       if (item && item.url && ordered.indexOf(item) < 0) ordered.push(item);
     }
     var i;
+    // 自动档与所选具体档位可能指向同一清单：优先返回具体档位条目，
+    // 让刷新后的 qn/tier 与用户选择保持一致。
     for (i = 0; i < available.length; i++) {
-      var next = available[i].requestContext || {};
-      if (wantedTier && text(next.tier) === wantedTier &&
-          (!wantedSource || text(next.source) === wantedSource)) add(available[i]);
+      var exactCtx = available[i].requestContext || {};
+      if (wantedUrl && text(available[i].url) === wantedUrl &&
+          text(exactCtx.tier) !== "auto") add(available[i]);
+    }
+    for (i = 0; i < available.length; i++) {
+      if (wantedUrl && text(available[i].url) === wantedUrl) add(available[i]);
+    }
+    if (wantedTier) {
+      for (i = 0; i < available.length; i++) {
+        var tierCtx = available[i].requestContext || {};
+        if (text(tierCtx.tier) === wantedTier &&
+            (!wantedSource || text(tierCtx.source) === wantedSource)) add(available[i]);
+      }
     }
     if (wantedQn) {
+      // 同档先找具体清晰度条目，再退回自动档包装，避免把"自动"标题带回去。
       for (i = 0; i < available.length; i++) {
-        if (Number(available[i].qn) === wantedQn) add(available[i]);
+        var sameCtx = available[i].requestContext || {};
+        if (text(sameCtx.tier) !== "auto" &&
+            qualityConcreteQn(available[i]) === wantedQn &&
+            (!wantedSource || text(sameCtx.source) === wantedSource)) add(available[i]);
+      }
+      for (i = 0; i < available.length; i++) {
+        var autoCtx = available[i].requestContext || {};
+        if (text(autoCtx.tier) === "auto" &&
+            qualityConcreteQn(available[i]) === wantedQn &&
+            (!wantedSource || text(autoCtx.source) === wantedSource)) add(available[i]);
+      }
+      for (i = 0; i < available.length; i++) {
+        var lowerCtx = available[i].requestContext || {};
+        var lowerQn = qualityConcreteQn(available[i]);
+        if (lowerQn && lowerQn < wantedQn &&
+            (!wantedSource || text(lowerCtx.source) === wantedSource)) add(available[i]);
+      }
+      for (i = 0; i < available.length; i++) {
+        var otherQn = qualityConcreteQn(available[i]);
+        if (otherQn && otherQn < wantedQn) add(available[i]);
       }
     }
     if (wantedSource) {
       for (i = 0; i < available.length; i++) {
-        var ctx = available[i].requestContext || {};
-        if (text(ctx.source) === wantedSource) add(available[i]);
+        var sourceCtx = available[i].requestContext || {};
+        if (text(sourceCtx.source) === wantedSource) add(available[i]);
       }
     }
     for (i = 0; i < available.length; i++) add(available[i]);
@@ -1389,7 +1525,7 @@
   }
 
   // AngelLive 宿主在播放地址失效/需要重连时可调用此钩子。
-  // 重新请求主播 cam 与代理签名地址，并优先返回原先选中的线路和清晰度。
+  // 重新请求主播 cam 与代理签名地址，并优先保持原先播放的线路和清晰度。
   async function refreshPlayback(payload) {
     payload = payload || {};
     var quality = payload.quality || {};
@@ -1401,7 +1537,7 @@
     var cached = readPlaybackCache(roomId);
     if (cached && Date.now() - cached.createdAt <= REFRESH_FAST_WINDOW_MS) {
       var cachedCandidates = orderRefreshCandidates(
-        flattenQualityGroups(applyCachedMeasurement(cached.groups)), context, quality
+        flattenQualityGroups(cached.groups), context, quality
       );
       for (var c = 0; c < cachedCandidates.length; c++) {
         if (isUsablePlaybackUrl(cachedCandidates[c].url)) return cachedCandidates[c];

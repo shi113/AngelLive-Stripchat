@@ -1,9 +1,18 @@
 {
   "apiVersion": 1,
-  "generatedAt": "2026-12-02T20:12:56Z",
+  "generatedAt": "2026-12-03T03:36:01Z",
   "plugins": [
     {
       "changelog": [
+        "修复播放中途卡顿与音画不同步：自动档改回稳定性优先，没有测速数据时最多给约 720p，不再默认拉最高档。",
+        "起播阶段不再启动分片测速：吞吐采样只保留在详情页预热，且开始播放后立即放弃剩余预热请求，避免与播放器首缓冲抢带宽。",
+        "测速改为连续采样两个 64KB 分片并取较差值，替代容易高估的 32KB 单次突发采样；常规档安全系数 0.6、最高档 0.5。",
+        "新增 5 分钟房间档位记忆：实测降档后不再自动升档，测速缓存过期或重进房间时保持原档，减少播放中途跳档重连。",
+        "自动档记录实际落到的分辨率 resolvedQn；refreshPlayback 按同档刷新，候选排序优先保持当前分辨率并优先降档。",
+        "播放缓存不再被后台测速结果改写：返回给宿主的地址与档位在缓存有效期内保持不变，避免重解析造成地址跳变。",
+        "清单响应超过 800ms 直接选 2Mbps 以内保守档；采样接近 1.2 秒超时按慢网降档，快速失败不误判为慢网。",
+        "保留 5 秒总预算、并行探测、20 秒播放缓存、手动档位、详情预热、弱网降档与代理失败直连回退。",
+        "插件仍只负责线路与清晰度选择；播放器缓冲、直播边缘延迟与音画同步由 AngelLive 宿主和流端决定。",
         "默认自动档不再封顶 720p：有测速数据时按 0.75 安全系数选能稳定播放的最高档，快网首次起播直接使用 1080p。",
         "没有测速数据时按清单 TTFB 决策：非慢网直接使用可达的最高档，清单超过 800ms 才降到 2Mbps 以内档位。",
         "房间详情预热阶段后台采样最高档首片吞吐，按房间 ID/用户名双键缓存 90 秒；首次播放直接复用，预热与起播不重复测速。",
@@ -52,12 +61,12 @@
       "platformDescription": "浏览公开主播、搜索、查看详情，并尝试 HLS 播放。",
       "platformName": "Stripchat",
       "pluginId": "community.stripchat",
-      "sha256": "53f7398ecdb603451516cf9e9ad64d48faed6abfa353dba2a18dd2f276b0a83f",
-      "version": "0.4.7",
-      "zipURL": "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.7.zip",
+      "sha256": "64021bd88c3bbc4b1a672d781ba618eb793e8ff692ce95790b13f444be1aed3c",
+      "version": "0.4.8",
+      "zipURL": "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.8.zip",
       "zipURLs": [
-        "https://ghfast.top/https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.7.zip",
-        "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.7.zip"
+        "https://ghfast.top/https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.8.zip",
+        "https://raw.githubusercontent.com/shi113/AngelLive-Stripchat/main/stripchat-angellive-plugin-0.4.8.zip"
       ]
     }
   ]

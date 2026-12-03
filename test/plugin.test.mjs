@@ -30,7 +30,12 @@ function playlistBody(segmentName = "seg.ts") {
   return "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n" + segmentName + "\n";
 }
 
-function segmentSample(bytes = 32768) {
+function twoSegmentPlaylist() {
+  return "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n" +
+    "#EXTINF:2.0,\nseg-a.ts\n#EXTINF:2.0,\nseg-b.ts\n";
+}
+
+function segmentSample(bytes = 65536) {
   return { status: 206, bodyBase64: Buffer.alloc(bytes, 1).toString("base64") };
 }
 
@@ -222,7 +227,7 @@ test("getRoomDetail resolves a username and normalizes the cam payload", async (
   assert.equal(requests.length, 2);
 });
 
-test("getPlayback prefers signed proxy qualities, dedupes by qn, and starts at the top tier", async () => {
+test("getPlayback prefers signed proxy qualities, dedupes by qn, and defaults to a safe tier", async () => {
   const qualities = [
     { title: "720p", qn: 720, url: signedPlaylist(720) },
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
@@ -239,126 +244,156 @@ test("getPlayback prefers signed proxy qualities, dedupes by qn, and starts at t
   assert.equal(groups[0].cdn, "proxy");
   assert.equal(groups[0].qualitys.length, 3);
   assert.equal(Array.from(groups[0].qualitys, (q) => q.qn).join(","), "10000,1080,720");
-  // 清单 TTFB 正常时不再封顶 720p，自动档直接使用可达的最高档。
-  assert.equal(groups[0].qualitys[0].url, signedPlaylist(1080));
+  // 没有测速数据时自动档封顶约 720p，1080p 仍保留给用户手动选择。
+  assert.equal(groups[0].qualitys[0].url, signedPlaylist(720));
   assert.equal(groups[0].qualitys[0].requestContext.source, "proxy");
+  assert.equal(groups[0].qualitys[0].requestContext.tier, "auto");
+  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, 720);
   assert.equal(groups[0].qualitys[1].requestContext.tier, "qn:1080");
   assert.equal(groups[0].qualitys[2].title, "720p");
-  // 最高档可达时只探测一次清单，随后用首片测速（共 4 个请求）。
-  assert.equal(requests.length, 4);
+  // cam、清晰度、最高档清单探测各一次；起播不再追加分片测速。
+  assert.equal(requests.length, 3);
+  assert.equal(requests.some((request) => request.url.indexOf(PROXY + "/seg") === 0), false);
 });
 
-test("getPlayback keeps 1080p when the measured throughput is high", async () => {
+test("getPlayback keeps 1080p when the prewarm throughput is high", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) },
     { title: "480p", qn: 480, url: signedPlaylist(480) }
   ];
-  const { plugin, clock, requests } = load(measuredHandler(qualities, {
-    segment: (fakeClock) => {
+  const { plugin, clock, requests } = load((options, fakeClock) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") return ok({ qualitys: qualities });
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: twoSegmentPlaylist() };
+    }
+    if (options.url === PROXY + "/seg-a.ts" || options.url === PROXY + "/seg-b.ts") {
       fakeClock.advance(10);
       return segmentSample();
     }
-  }));
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  // 详情页预热连续采样两个分片，高速网络下直接确认 1080p。
+  await plugin.getRoomDetail({ roomId: "42" });
+  await flush();
 
   const first = await plugin.getPlayback({ roomId: "42" });
-  // 快网首播：清单 TTFB 正常时直接给 1080p，同时后台测 1080p 分片。
   assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
+  assert.equal(first[0].qualitys[0].requestContext.resolvedQn, 1080);
   assert.equal(Array.from(first[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
-  await flush();
 
-  const segment = requests.find((request) => request.url === PROXY + "/seg.ts");
-  assert.ok(segment);
-  assert.equal(segment.headers.Range, "bytes=0-32767");
-  assert.equal(segment.timeoutMs, 1200);
-  assert.equal(segment.successCacheTTLms, 0);
+  const segments = requests.filter((request) => request.url.indexOf(PROXY + "/seg-") === 0);
+  assert.equal(segments.length, 2);
+  assert.equal(segments[0].headers.Range, "bytes=0-65535");
+  assert.equal(segments[0].timeoutMs, 1200);
+  assert.equal(segments[0].successCacheTTLms, 0);
 
-  // 实测吞吐足够高，缓存过期后自动档仍保持 1080p。
+  // 播放结果缓存 20 秒过期后重新解析，测速结果仍在缓存内，自动档保持 1080p。
   clock.advance(21000);
   const second = await plugin.getPlayback({ roomId: "42" });
   assert.equal(second[0].qualitys[0].url, signedPlaylist(1080));
-  assert.equal(requests.filter((request) => request.url === PROXY + "/seg.ts").length, 1);
+  assert.equal(requests.filter((request) => request.url.indexOf(PROXY + "/seg-") === 0).length, 2);
 });
 
-test("getPlayback applies a measured 720p downgrade after the fast first resolve", async () => {
+test("getPlayback applies a prewarm 720p downgrade before playback starts", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) },
     { title: "480p", qn: 480, url: signedPlaylist(480) }
   ];
-  // 32KB / 50ms ≈ 5.2Mbps，预留 25% 余量后不足以支撑 1080p 的估算码率。
-  const { plugin, clock, requests } = load(measuredHandler(qualities, {
-    segment: (fakeClock) => {
-      fakeClock.advance(50);
+  // 64KB / 87ms ≈ 6.0Mbps，不足以支撑 1080p 的两倍余量，但足够 720p。
+  const { plugin, clock, requests } = load((options, fakeClock) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") return ok({ qualitys: qualities });
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: twoSegmentPlaylist() };
+    }
+    if (options.url === PROXY + "/seg-a.ts" || options.url === PROXY + "/seg-b.ts") {
+      fakeClock.advance(87);
       return segmentSample();
     }
-  }));
+    throw new Error("unexpected request: " + options.url);
+  });
 
-  const first = await plugin.getPlayback({ roomId: "42" });
-  // 首次列表/详情没有预热数据，快清单直接先给 1080p，不阻塞测速。
-  assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
+  await plugin.getRoomDetail({ roomId: "42" });
   await flush();
 
-  // 播放结果缓存过期后重新解析，但测速结果仍在缓存内，直接降到 720p。
-  clock.advance(21000);
-  const second = await plugin.getPlayback({ roomId: "42" });
-
-  assert.equal(second[0].qualitys[0].url, signedPlaylist(720));
-  assert.equal(second[0].qualitys[0].requestContext.tier, "auto");
+  // 首次起播直接按预热结果落到 720p，而不是先拉 1080p 再降档。
+  const first = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(first[0].qualitys[0].url, signedPlaylist(720));
+  assert.equal(first[0].qualitys[0].requestContext.tier, "auto");
+  assert.equal(first[0].qualitys[0].requestContext.resolvedQn, 720);
   // 自动档降为 720p，但已确认可达的 1080p 仍保留给用户手动选择。
-  assert.equal(Array.from(second[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
-  assert.equal(second[0].qualitys[2].requestContext.tier, "qn:720");
-  // 首次 4 个请求（含后台测速）；缓存过期后重新请求清晰度和清单，测速不再重复。
-  assert.equal(requests.length, 6);
-  assert.equal(requests.filter((request) => request.url === PROXY + "/seg.ts").length, 1);
+  assert.equal(Array.from(first[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
+  assert.equal(first[0].qualitys[2].requestContext.tier, "qn:720");
+
+  // 播放缓存过期后测速结果仍在，自动档保持 720p，不会来回跳档。
+  clock.advance(21000);
+  const second = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(second[0].qualitys[0].url, signedPlaylist(720));
+  assert.equal(requests.filter((request) => request.url.indexOf(PROXY + "/seg-") === 0).length, 2);
 });
 
-test("getPlayback treats ~6.7Mbps as enough for 1080p with the 0.75 safety margin", async () => {
+test("getPlayback needs double headroom before trusting 1080p", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) },
     { title: "480p", qn: 480, url: signedPlaylist(480) }
   ];
-  // 32KB / 39ms ≈ 6.7Mbps；0.75 安全系数后约 5.0Mbps，刚好覆盖 1080p 估算码率。
-  const { plugin, clock } = load(measuredHandler(qualities, {
-    segment: (fakeClock) => {
-      fakeClock.advance(39);
-      return segmentSample();
-    }
-  }));
+  async function firstPlaybackUrlWithSampleMs(sampleMs) {
+    const { plugin } = load((options, fakeClock) => {
+      if (options.url === CAM_URL) return ok(camData());
+      if (options.url === PROXY + "/qualities?room=alice") return ok({ qualitys: qualities });
+      if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+        return { status: 200, bodyText: twoSegmentPlaylist() };
+      }
+      if (options.url === PROXY + "/seg-a.ts" || options.url === PROXY + "/seg-b.ts") {
+        fakeClock.advance(sampleMs);
+        return segmentSample();
+      }
+      throw new Error("unexpected request: " + options.url);
+    });
+    await plugin.getRoomDetail({ roomId: "42" });
+    await flush();
+    const groups = await plugin.getPlayback({ roomId: "42" });
+    return groups[0].qualitys[0].url;
+  }
 
-  const first = await plugin.getPlayback({ roomId: "42" });
-  assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
-  await flush();
-
-  clock.advance(21000);
-  const second = await plugin.getPlayback({ roomId: "42" });
-  assert.equal(second[0].qualitys[0].url, signedPlaylist(1080));
+  // 64KB / 40ms ≈ 13Mbps：超过 1080p 估算码率的两倍，保留 1080p。
+  assert.equal(await firstPlaybackUrlWithSampleMs(40), signedPlaylist(1080));
+  // 64KB / 60ms ≈ 8.7Mbps：只够 720p 的 ~1.7 倍余量，自动档降到 720p。
+  assert.equal(await firstPlaybackUrlWithSampleMs(60), signedPlaylist(720));
 });
 
-test("getPlayback applies the lowest tier when the cached measurement is poor", async () => {
+test("getPlayback applies the lowest tier when the prewarm measurement is poor", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) },
     { title: "480p", qn: 480, url: signedPlaylist(480) }
   ];
-  // 32KB / 200ms ≈ 1.3Mbps，低于任何档位的估算码率，退回最低档。
-  const { plugin, clock } = load(measuredHandler(qualities, {
-    segment: (fakeClock) => {
-      fakeClock.advance(200);
+  // 64KB / 200ms ≈ 2.6Mbps，低于任何档位的估算码率，退回最低档。
+  const { plugin } = load((options, clock) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") return ok({ qualitys: qualities });
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: twoSegmentPlaylist() };
+    }
+    if (options.url === PROXY + "/seg-a.ts" || options.url === PROXY + "/seg-b.ts") {
+      clock.advance(200);
       return segmentSample();
     }
-  }));
+    throw new Error("unexpected request: " + options.url);
+  });
 
-  const first = await plugin.getPlayback({ roomId: "42" });
-  assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
+  await plugin.getRoomDetail({ roomId: "42" });
   await flush();
 
-  clock.advance(21000);
-  const second = await plugin.getPlayback({ roomId: "42" });
-
-  assert.equal(second[0].qualitys[0].url, signedPlaylist(480));
-  assert.equal(Array.from(second[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
+  const groups = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(groups[0].qualitys[0].url, signedPlaylist(480));
+  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, 480);
+  assert.equal(Array.from(groups[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
 });
 
 test("getPlayback chooses a conservative tier without measuring when the playlist is slow", async () => {
@@ -381,46 +416,44 @@ test("getPlayback chooses a conservative tier without measuring when the playlis
   assert.equal(requests.length, 3);
 });
 
-test("getPlayback keeps the top tier when the segment probe fails fast", async () => {
+test("getPlayback uses the default tier when prewarm cannot measure throughput", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) }
   ];
-  const { plugin, clock } = load(measuredHandler(qualities, {
+  const { plugin } = load(measuredHandler(qualities, {
     segment: () => httpStatus(403)
   }));
 
-  const first = await plugin.getPlayback({ roomId: "42" });
-  // 快速失败可能只是 Range 不受支持，不能据此误判为慢网；保持最高档。
-  assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
+  await plugin.getRoomDetail({ roomId: "42" });
   await flush();
 
-  clock.advance(21000);
-  const second = await plugin.getPlayback({ roomId: "42" });
-  assert.equal(second[0].qualitys[0].url, signedPlaylist(1080));
+  // Range 不受支持时测不到吞吐，不能据此误判为慢网；回到无数据的 720p 默认档。
+  const groups = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(groups[0].qualitys[0].url, signedPlaylist(720));
+  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, 720);
 });
 
-test("getPlayback treats a cached near-timeout measurement as a slow network", async () => {
+test("getPlayback treats a near-timeout prewarm sample as a slow network", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) },
     { title: "480p", qn: 480, url: signedPlaylist(480) }
   ];
-  const { plugin, clock } = load(measuredHandler(qualities, {
+  const { plugin } = load(measuredHandler(qualities, {
     segment: (fakeClock) => {
       fakeClock.advance(1000);
       return httpStatus(403);
     }
   }));
 
-  const first = await plugin.getPlayback({ roomId: "42" });
-  assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
+  await plugin.getRoomDetail({ roomId: "42" });
   await flush();
 
-  clock.advance(21000);
-  const second = await plugin.getPlayback({ roomId: "42" });
-
-  assert.equal(second[0].qualitys[0].url, signedPlaylist(480));
+  const groups = await plugin.getPlayback({ roomId: "42" });
+  // 采样接近 1.2 秒超时：即使没拿到字节数也按慢网处理，直接给保守档。
+  assert.equal(groups[0].qualitys[0].url, signedPlaylist(480));
+  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, 480);
 });
 
 test("getPlayback skips the segment probe for tiers below 720p", async () => {
@@ -442,32 +475,27 @@ test("getPlayback skips the segment probe for tiers below 720p", async () => {
   assert.equal(requests.length, 3);
 });
 
-test("getPlayback returns before the background segment probe completes", async () => {
-  let releaseSegment = null;
+test("getPlayback never starts a segment throughput probe while starting playback", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) }
   ];
-  const { plugin } = load((options) => {
+  const { plugin, requests } = load((options) => {
     if (options.url === CAM_URL) return ok(camData());
     if (options.url === PROXY + "/qualities?room=alice") return ok({ qualitys: qualities });
     if (options.url.indexOf(PROXY + "/playlist?") === 0) {
       return { status: 200, bodyText: playlistBody() };
-    }
-    if (options.url === PROXY + "/seg.ts") {
-      return new Promise((resolve) => {
-        releaseSegment = () => resolve(segmentSample());
-      });
     }
     throw new Error("unexpected request: " + options.url);
   });
 
   const groups = await plugin.getPlayback({ roomId: "42" });
 
-  assert.equal(groups[0].qualitys[0].url, signedPlaylist(1080));
-  assert.equal(typeof releaseSegment, "function");
-  releaseSegment();
-  await flush();
+  assert.equal(groups[0].qualitys[0].url, signedPlaylist(720));
+  // 起播只做 cam、清晰度、最高档清单三个请求；分片探测留给详情页预热，
+  // 避免和播放器首缓冲抢带宽。
+  assert.equal(requests.length, 3);
+  assert.equal(requests.some((request) => request.url.indexOf(PROXY + "/seg") === 0), false);
 });
 
 test("getPlayback reuses the short-lived result and returns a defensive copy", async () => {
@@ -790,7 +818,8 @@ test("refreshPlayback skips an unreachable preferred tier and returns a reachabl
   clock.advance(6000);
   const refreshed = await plugin.refreshPlayback({ quality: selected });
   assert.notEqual(refreshed.url, preferred);
-  assert.equal(refreshed.url, top);
+  // 刷新失败恢复优先保持不升档：720p 不可达时退到 480p，而不是跳到 1080p。
+  assert.equal(refreshed.url, low);
 });
 
 test("refreshPlayback keeps the originally selected tier and falls back to qn", async () => {
@@ -832,14 +861,14 @@ test("concurrent playback requests share one fetch and the next call hits the ca
   ]);
 
   assert.equal(first[0].qualitys[0].url, second[0].qualitys[0].url);
-  // cam、清晰度、清单探测各一次，另有一次后台测速请求。
-  assert.equal(requests.length, 4);
+  // cam、清晰度、清单探测各一次；起播不追加后台测速请求。
+  assert.equal(requests.length, 3);
   assert.equal(requests.filter((request) => request.url === CAM_URL).length, 1);
   assert.equal(requests.filter((request) => request.url === PROXY + "/qualities?room=alice").length, 1);
 
   // 20 秒结果缓存内重进同一房间，不再发起任何请求。
   await plugin.getPlayback({ roomId: "42" });
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 3);
 });
 
 test("playback rejects non-public rooms and missing identifiers", async () => {
@@ -907,29 +936,120 @@ test("getPlayback returns the proxy address without waiting for a stalled cam", 
   }
 });
 
-test("background measurement applies to cached playback results before cache expiry", async () => {
+test("quality memory keeps a measured downgrade after the measurement cache expires", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) },
     { title: "480p", qn: 480, url: signedPlaylist(480) }
   ];
-  const { plugin, clock, requests } = load(measuredHandler(qualities, {
-    segment: (fakeClock) => {
+  const { plugin, clock, requests } = load((options, fakeClock) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") return ok({ qualitys: qualities });
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: twoSegmentPlaylist() };
+    }
+    if (options.url === PROXY + "/seg-a.ts" || options.url === PROXY + "/seg-b.ts") {
       fakeClock.advance(200);
       return segmentSample();
     }
-  }));
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  await plugin.getRoomDetail({ roomId: "42" });
+  await flush();
 
   const first = await plugin.getPlayback({ roomId: "42" });
-  assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
-  await flush();
-  const requestCount = requests.length;
+  assert.equal(first[0].qualitys[0].url, signedPlaylist(480));
 
-  // 仍在 20 秒播放缓存内，但后台测速已完成：直接复用缓存并按测速结果降档。
-  clock.advance(2000);
+  // 90 秒测速缓存过期、20 秒播放缓存过期后，档位记忆仍把自动档保持在 480p。
+  clock.advance(95000);
   const second = await plugin.getPlayback({ roomId: "42" });
   assert.equal(second[0].qualitys[0].url, signedPlaylist(480));
+
+  // 超过 5 分钟档位记忆后，没有测速数据时回到 720p 默认档，而不是直接升回 1080p。
+  clock.advance(310000);
+  const third = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(third[0].qualitys[0].url, signedPlaylist(720));
+  assert.equal(requests.filter((request) => request.url.indexOf(PROXY + "/seg-") === 0).length, 2);
+});
+
+test("throughput sampling uses the worse of two segments", async () => {
+  const qualities = [
+    { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
+    { title: "720p", qn: 720, url: signedPlaylist(720) },
+    { title: "480p", qn: 480, url: signedPlaylist(480) }
+  ];
+  const { plugin } = load((options, clock) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") return ok({ qualitys: qualities });
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: twoSegmentPlaylist() };
+    }
+    if (options.url === PROXY + "/seg-a.ts") {
+      clock.advance(10);
+      return segmentSample();
+    }
+    if (options.url === PROXY + "/seg-b.ts") {
+      clock.advance(90);
+      return segmentSample();
+    }
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  await plugin.getRoomDetail({ roomId: "42" });
+  await flush();
+
+  // 首片约 52Mbps、次片约 5.8Mbps：按较差样本选 720p，而不是按突发首片选 1080p。
+  const groups = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(groups[0].qualitys[0].url, signedPlaylist(720));
+});
+
+test("detail prewarm stops probing once playback starts", async () => {
+  const qualities = [
+    { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
+    { title: "720p", qn: 720, url: signedPlaylist(720) },
+    { title: "480p", qn: 480, url: signedPlaylist(480) }
+  ];
+  const { plugin, requests } = load((options, clock) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") return ok({ qualitys: qualities });
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: playlistBody() };
+    }
+    if (options.url === PROXY + "/seg.ts") {
+      clock.advance(10);
+      return segmentSample();
+    }
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  await plugin.getPlayback({ roomId: "42" });
+  const requestCount = requests.length;
+
+  // 已开始播放时详情页又触发预热：只允许复用清晰度缓存，不能再探测清单/分片。
+  await plugin.getRoomDetail({ roomId: "42" });
+  await flush();
+
   assert.equal(requests.length, requestCount);
+});
+
+test("refreshPlayback keeps the resolved tier of the auto quality", async () => {
+  const qualities = [
+    { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
+    { title: "720p", qn: 720, url: signedPlaylist(720) },
+    { title: "480p", qn: 480, url: signedPlaylist(480) }
+  ];
+  const { plugin, clock } = load(proxyHandler(qualities));
+
+  const groups = await plugin.getPlayback({ roomId: "42" });
+  const auto = groups[0].qualitys[0];
+  assert.equal(auto.requestContext.resolvedQn, 720);
+
+  clock.advance(6000);
+  const refreshed = await plugin.refreshPlayback({ quality: auto });
+  // 自动档刷新仍指向 720p 清单，不会因为重新解析回到默认档或升档。
+  assert.equal(refreshed.url, signedPlaylist(720));
+  assert.equal(refreshed.requestContext.resolvedQn, 720);
 });
 
 test("getPlayback picks the first successful alternative by TTFB", async () => {
