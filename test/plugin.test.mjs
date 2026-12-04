@@ -58,9 +58,10 @@ function load(handler) {
         return handler(options, clock);
       }
     },
-    raise(code, message) {
+    raise(code, message, context) {
       const error = new Error(message);
       error.code = code;
+      error.context = context || {};
       throw error;
     }
   };
@@ -925,14 +926,16 @@ test("playback rejects non-public rooms and missing identifiers", async () => {
     throw new Error("unexpected request: " + options.url);
   });
   await assert.rejects(privateHost.plugin.getPlayback({ roomId: "42" }), (error) => {
-    assert.equal(error.code, "UPSTREAM");
-    assert.match(error.message, /不在公开直播/);
+    assert.equal(error.code, "AUTH_REQUIRED");
+    assert.match(error.message, /私密直播/);
+    assert.equal(error.context.stage, "playback");
     return true;
   });
 
   const missing = load(() => ok({}));
   await assert.rejects(missing.plugin.getPlayback({}), (error) => {
-    assert.equal(error.code, "UPSTREAM");
+    assert.equal(error.code, "INVALID_ARGS");
+    assert.equal(error.context.stage, "playback");
     return true;
   });
 });
@@ -942,13 +945,22 @@ test("API failures and malformed JSON produce readable errors", async () => {
     assert.ok(options.url.indexOf(API) === 0);
     return httpStatus(503);
   });
-  await assert.rejects(failing.plugin.getRooms({ page: 1 }), /HTTP 503/);
+  await assert.rejects(failing.plugin.getRooms({ page: 1 }), (error) => {
+    assert.match(error.message, /HTTP 503/);
+    assert.equal(error.code, "UPSTREAM");
+    assert.equal(error.context.stage, "rooms-fallback");
+    return true;
+  });
 
   const malformed = load((options) => {
     assert.ok(options.url.indexOf(API) === 0);
     return { status: 200, bodyText: "not-json" };
   });
-  await assert.rejects(malformed.plugin.getRooms({ page: 1 }), /格式无法识别/);
+  await assert.rejects(malformed.plugin.getRooms({ page: 1 }), (error) => {
+    assert.match(error.message, /格式无法识别/);
+    assert.equal(error.code, "PARSE");
+    return true;
+  });
 });
 
 test("getPlayback returns the proxy address without waiting for a stalled cam", async () => {
@@ -1301,6 +1313,55 @@ test("getLiveState reuses the cam detail without triggering playback prewarm", a
   assert.equal(state.room.userName, "alice");
   // 状态轮询只取 cam，不额外拉清晰度/清单/分片。
   assert.equal(requests.length, 1);
+});
+
+test("public failures use host error codes and diagnostic context", async () => {
+  async function playbackError(handler) {
+    const { plugin } = load(handler);
+    try {
+      await plugin.getPlayback({ roomId: "42" });
+    } catch (error) {
+      return error;
+    }
+    assert.fail("getPlayback should fail");
+  }
+
+  const rateLimited = await playbackError(() => httpStatus(429));
+  assert.equal(rateLimited.code, "RATE_LIMITED");
+  assert.equal(rateLimited.context.stage, "cam");
+  assert.equal(rateLimited.context.httpStatus, 429);
+
+  const notFound = await playbackError(() => httpStatus(404));
+  assert.equal(notFound.code, "NOT_FOUND");
+
+  const empty = await playbackError(() => ({ status: 200, bodyText: "" }));
+  assert.equal(empty.code, "INVALID_RESPONSE");
+
+  const network = await playbackError(() => {
+    throw new Error("socket closed");
+  });
+  assert.equal(network.code, "NETWORK");
+
+  const search = load(() => {
+    throw new Error("socket closed");
+  });
+  await assert.rejects(search.plugin.search({ keyword: "alice" }), (error) => {
+    assert.equal(error.code, "NETWORK");
+    assert.ok(["search", "user-id"].includes(error.context.stage));
+    return true;
+  });
+
+  const missingDetail = load(() => ok({}));
+  await assert.rejects(missingDetail.plugin.getRoomDetail({}), (error) => {
+    assert.equal(error.code, "INVALID_ARGS");
+    assert.equal(error.context.stage, "room-detail");
+    return true;
+  });
+  await assert.rejects(missingDetail.plugin.getLiveState({}), (error) => {
+    assert.equal(error.code, "INVALID_ARGS");
+    assert.equal(error.context.stage, "live-state");
+    return true;
+  });
 });
 
 test("getPlayback output decodes as the host's strict LiveQualityModel", async () => {

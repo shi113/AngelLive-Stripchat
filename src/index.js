@@ -81,6 +81,19 @@
   }
   function queryEncode(v) { return encodeURIComponent(text(v)); }
 
+  function fail(code, message, context) {
+    Host.raise(code, message, context || {});
+  }
+
+  function httpErrorCode(status) {
+    if (status === 401) return "AUTH_REQUIRED";
+    if (status === 403) return "BLOCKED";
+    if (status === 404) return "NOT_FOUND";
+    if (status === 408 || status === 504) return "TIMEOUT";
+    if (status === 429) return "RATE_LIMITED";
+    return "UPSTREAM";
+  }
+
   function cacheKey(v) { return text(v).trim().toLowerCase(); }
 
   function cloneValue(value) {
@@ -345,33 +358,45 @@
     return CDN + "/" + u;
   }
 
-  async function requestJSON(url, timeoutMs) {
+  async function requestJSON(url, timeoutMs, stage) {
     var requestTimeout = timeoutMs === undefined ? 15000 : Number(timeoutMs);
-    if (!(requestTimeout > 0)) throw new Error("播放解析超时");
-    var response = await Host.http.request({
-      url: url,
-      method: "GET",
-      timeoutMs: requestTimeout,
-      successCacheTTLms: 10000,
-      failureCacheTTLms: 2000,
-      headers: {
-        "Accept": "application/json, text/plain, */*",
-        "Referer": REFERER,
-        "Origin": "https://stripchat.com",
-        "X-Requested-With": "XMLHttpRequest",
-        "User-Agent": UA
-      }
-    });
+    var context = { stage: text(stage) || "api" };
+    if (!(requestTimeout > 0)) fail("TIMEOUT", "播放解析超时", context);
+    var response;
+    try {
+      response = await Host.http.request({
+        url: url,
+        method: "GET",
+        timeoutMs: requestTimeout,
+        successCacheTTLms: 10000,
+        failureCacheTTLms: 2000,
+        headers: {
+          "Accept": "application/json, text/plain, */*",
+          "Referer": REFERER,
+          "Origin": "https://stripchat.com",
+          "X-Requested-With": "XMLHttpRequest",
+          "User-Agent": UA
+        }
+      });
+    } catch (error) {
+      if (error && error.code) throw error;
+      fail("NETWORK", "Stripchat API 网络请求失败", context);
+    }
     var status = Number(response && response.status || 0);
     var body = response && response.bodyText;
     if (status < 200 || status >= 300) {
-      throw new Error("Stripchat API 请求失败（HTTP " + status + "）");
+      context.httpStatus = status;
+      fail(httpErrorCode(status), "Stripchat API 请求失败（HTTP " + status + "）", context);
     }
     if (typeof body !== "string" || !body.length) {
-      throw new Error("Stripchat API 返回空数据");
+      context.httpStatus = status;
+      fail("INVALID_RESPONSE", "Stripchat API 返回空数据", context);
     }
     try { return JSON.parse(body); }
-    catch (e) { throw new Error("Stripchat API 返回格式无法识别"); }
+    catch (e) {
+      context.httpStatus = status;
+      fail("PARSE", "Stripchat API 返回格式无法识别", context);
+    }
   }
 
   async function requestText(url, timeoutMs) {
@@ -473,9 +498,9 @@
 
   async function resolveUserId(idOrName, deadline) {
     var s = text(idOrName).trim();
-    if (!s) throw new Error("缺少主播标识");
+    if (!s) fail("INVALID_ARGS", "缺少主播标识", { stage: "user-id" });
     if (/^\d+$/.test(s)) return s;
-    var data = await requestJSON(API + "/users/user-ids/" + queryEncode(s), boundedTimeout(15000, deadline));
+    var data = await requestJSON(API + "/users/user-ids/" + queryEncode(s), boundedTimeout(15000, deadline), "user-id");
     if (typeof data === "number") return text(data);
     if (data && data.userId) return text(data.userId);
     if (data && data.id) return text(data.id);
@@ -502,7 +527,8 @@
     var id = text(cachedRoomId(idOrName)).trim() || await resolveUserId(idOrName, fetchDeadline);
     var data = await requestJSON(
       API + "/v2/models/" + queryEncode(id) + "/cam",
-      boundedTimeout(15000, fetchDeadline)
+      boundedTimeout(15000, fetchDeadline),
+      "cam"
     );
     var result = { id: id, data: data };
     writeCache(camCache, key, cloneValue(result), CAM_CACHE_TTL_MS);
@@ -540,10 +566,19 @@
   function assertPublicCam(info) {
     if (!info) return;
     if (info.status && info.status !== "public" && info.status !== "groupshow") {
-      Host.raise("UPSTREAM", "主播当前不在公开直播（状态: " + info.status + "）");
+      if (info.status === "private" || info.status === "p2p" || info.status === "password") {
+        fail("AUTH_REQUIRED", "主播当前在私密直播（状态: " + info.status + "）", {
+          stage: "playback",
+          roomStatus: info.status
+        });
+      }
+      fail("NOT_LIVE", "主播当前不在公开直播（状态: " + info.status + "）", {
+        stage: "playback",
+        roomStatus: info.status
+      });
     }
     if (isFalseFlag(info.isLive)) {
-      Host.raise("UPSTREAM", "主播未开播");
+      fail("NOT_LIVE", "主播未开播", { stage: "playback" });
     }
   }
 
@@ -932,14 +967,14 @@
     var url = API + "/models?limit=" + PAGE_SIZE + "&offset=" + offset +
       "&primaryTag=" + queryEncode(category);
     try {
-      var data = await requestJSON(url);
+      var data = await requestJSON(url, undefined, "rooms");
       var rooms = dedupeRooms(unwrapModels(data));
       if (rooms.length) return rooms;
     } catch (e) {}
 
     var url2 = API + "/v2/models?limit=" + PAGE_SIZE + "&offset=" + offset +
       "&primaryTag=" + queryEncode(category) + "&device=desktop";
-    var data2 = await requestJSON(url2);
+    var data2 = await requestJSON(url2, undefined, "rooms-fallback");
     return dedupeRooms(unwrapModels(data2));
   }
 
@@ -947,32 +982,37 @@
     payload = payload || {};
     var keyword = text(payload.keyword || payload.query || payload.searchText || "").trim();
     if (!keyword) return [];
+    var lastError = null;
     try {
       var url = API + "/v4/models/search/suggestion?query=" + queryEncode(keyword) +
         "&limit=40&primaryTag=girls";
-      var data = await requestJSON(url);
+      var data = await requestJSON(url, undefined, "search");
       var rooms = dedupeRooms(unwrapModels(data));
       if (rooms.length) return rooms;
-    } catch (e) {}
+    } catch (e) {
+      lastError = e;
+    }
     try {
       var detail = await getModelDetail(keyword);
       if (detail && detail.userName) return [detail];
-    } catch (e2) {}
+    } catch (e2) {
+      lastError = e2;
+    }
+    if (lastError) throw lastError;
     return [];
   }
 
   async function getRoomDetail(payload) {
     payload = payload || {};
     var idOrName = payload.roomId || payload.userId || payload.userName || payload.username || "";
-    if (!idOrName) throw new Error("缺少主播标识");
+    if (!idOrName) fail("INVALID_ARGS", "缺少主播标识", { stage: "room-detail" });
     return await getModelDetail(idOrName);
   }
 
   async function getLiveState(payload) {
-    var room = await getModelDetail(
-      payload && (payload.roomId || payload.userId || payload.userName || payload.username || ""),
-      true
-    );
+    var idOrName = payload && (payload.roomId || payload.userId || payload.userName || payload.username || "");
+    if (!idOrName) fail("INVALID_ARGS", "缺少主播标识", { stage: "live-state" });
+    var room = await getModelDetail(idOrName, true);
     return { liveState: room.liveState, room: room };
   }
 
@@ -1273,7 +1313,7 @@
   }
 
   async function buildDirectGroups(streamName, playbackId, username, deadline, prefetched) {
-    if (!streamName) Host.raise("UPSTREAM", "无法获取流名称");
+    if (!streamName) fail("INVALID_RESPONSE", "无法获取流名称", { stage: "direct" });
     var masterGroups = buildMasterUrls(streamName);
     // prefetched 可能是已启动的探测任务：直接复用，避免代理失败后再串行等一轮。
     var foundMaster = prefetched === undefined
@@ -1323,7 +1363,7 @@
   async function getPlaybackInternal(payload) {
     payload = payload || {};
     var idOrName = payload.roomId || payload.userId || payload.userName || payload.username || "";
-    if (!idOrName) Host.raise("UPSTREAM", "缺少主播标识");
+    if (!idOrName) fail("INVALID_ARGS", "缺少主播标识", { stage: "playback" });
     notePlaybackRequest();
     var deadline = Date.now() + PLAYBACK_BUDGET_MS;
 
@@ -1415,7 +1455,10 @@
 
     // 没有用户名缓存：cam 必需，拿到真实用户名后再请求代理清晰度。
     var fetchedDirect = await camTask;
-    if (!fetchedDirect) throw camState.error || new Error("无法获取主播信息");
+    if (!fetchedDirect) {
+      if (camState.error) throw camState.error;
+      fail("UPSTREAM", "无法获取主播信息", { stage: "playback" });
+    }
     info = camInfoFromFetch(fetchedDirect, rawId);
     assertPublicCam(info);
     proxyQualities = await fetchProxyQualities(info.username, deadline);
@@ -1532,7 +1575,7 @@
     var quality = payload.quality || {};
     var context = quality.requestContext || {};
     var roomId = text(payload.roomId || quality.roomId || context.roomId || "").trim();
-    if (!roomId) Host.raise("UPSTREAM", "刷新播放地址时缺少主播标识");
+    if (!roomId) fail("INVALID_ARGS", "刷新播放地址时缺少主播标识", { stage: "refresh" });
 
     // 刚解析完的地址仍在短缓存内：直接返回原选择，避免重连/重进时再等网络。
     var cached = readPlaybackCache(roomId);
@@ -1547,7 +1590,7 @@
 
     var groups = await getPlayback({ roomId: roomId });
     var available = flattenQualityGroups(groups);
-    if (!available.length) Host.raise("UPSTREAM", "刷新后没有可用播放地址");
+    if (!available.length) fail("NOT_FOUND", "刷新后没有可用播放地址", { stage: "refresh" });
 
     var candidates = orderRefreshCandidates(available, context, quality);
     // 刷新本身就是失败恢复路径：确认候选清单可达后再交给播放器，
