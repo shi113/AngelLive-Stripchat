@@ -1,6 +1,7 @@
-# Stripchat Angel Live Plugin 0.4.8
+# Stripchat Angel Live Plugin 0.4.9
 
 - 主播列表、搜索、详情、直播状态与 HLS 播放。
+- 修复 0.4.8 的宿主解码失败：`requestContext` 是 `[String:String]`，`resolvedQn` 改为字符串；`getPlayback` 返回的所有质量项现在通过宿主契约校验。
 - 保留 AngelLive 已验证的 `LiveQualityModel` 字段和 `m3u8` 类型，不更改宿主接口。
 - 新增 `refreshPlayback`：播放地址失效时重新请求主播信息与播放清单，并优先保持原先选中的线路/清晰度。
 - 播放优先使用解析代理返回的签名清单；签名地址会校验有效期，签名响应不使用长缓存。
@@ -15,6 +16,14 @@
 - 加强 HLS 清单校验，拒绝只有 `#EXTM3U` 的异常响应。
 
 **边界说明：** 插件负责获取播放地址、选择线路/清晰度，并在宿主调用 `refreshPlayback` 时刷新地址；实际缓冲、预读、解码及播放状态展示仍由 AngelLive 宿主播放器控制。沙箱无法访问 stripchat.com，真实 CDN/代理耗时、吞吐与播放流畅度仍需在 AngelLive 真机环境验证。
+
+## 0.4.9 宿主 LiveQualityModel 解码热修
+
+0.4.8 在质量项的 `requestContext` 中写入了数字 `resolvedQn`。宿主将该字段解码为 `[String:String]`，单个数字会让整个 `Array<LiveQualityModel>` 解码失败，表现为“播放失败 — Invalid JS return value”。0.4.9 的处理：
+
+- `resolvedQn` 改为字符串，仍记录自动档实际落到的分辨率；`refreshPlayback` 与候选排序继续按数字读取，行为不变。
+- 新增宿主契约测试，严格检查 `requestContext`/`headers` 为字符串字典、`qn` 为整数、`playbackHints` 类型正确，并同时覆盖代理与直连两条返回路径。
+- 未改动播放策略、缓存、5 秒预算、手动档位或代理协议。
 
 ## 0.4.8 播放稳定性与音画同步修复
 

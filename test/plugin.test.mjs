@@ -69,6 +69,52 @@ function load(handler) {
   return { plugin: context.LiveParsePlugin, requests, clock };
 }
 
+function assertStringMap(value, path) {
+  assert.ok(value && typeof value === "object" && !Array.isArray(value), path + " must be an object");
+  for (const [key, item] of Object.entries(value)) {
+    assert.equal(typeof item, "string", path + "." + key + " must be a string");
+  }
+}
+
+function assertHostQuality(quality, path) {
+  assert.ok(quality && typeof quality === "object", path + " must be an object");
+  assert.equal(typeof quality.roomId, "string", path + ".roomId must be a string");
+  assert.equal(typeof quality.title, "string", path + ".title must be a string");
+  assert.ok(Number.isInteger(quality.qn), path + ".qn must be an Int");
+  assert.equal(typeof quality.url, "string", path + ".url must be a string");
+  assert.equal(typeof quality.liveCodeType, "string", path + ".liveCodeType must be a string");
+  assert.equal(typeof quality.liveType, "string", path + ".liveType must be a string");
+  assert.equal(typeof quality.userAgent, "string", path + ".userAgent must be a string");
+  assertStringMap(quality.headers, path + ".headers");
+  if (quality.requestContext !== undefined) {
+    assertStringMap(quality.requestContext, path + ".requestContext");
+  }
+  if (quality.playbackHints !== undefined) {
+    assert.ok(quality.playbackHints && typeof quality.playbackHints === "object", path + ".playbackHints must be an object");
+    assert.equal(typeof quality.playbackHints.isLive, "boolean", path + ".playbackHints.isLive must be a boolean");
+    for (const [key, item] of Object.entries(quality.playbackHints)) {
+      assert.ok(typeof item === "string" || typeof item === "boolean", path + ".playbackHints." + key + " has an unsupported type");
+    }
+  }
+}
+
+function assertLiveQualityModels(groups) {
+  assert.ok(Array.isArray(groups), "LiveQualityModel must be an array");
+  groups.forEach((group, groupIndex) => {
+    const groupPath = "groups[" + groupIndex + "]";
+    assert.ok(group && typeof group === "object", groupPath + " must be an object");
+    assert.equal(typeof group.cdn, "string", groupPath + ".cdn must be a string");
+    assert.equal(typeof group.displayName, "string", groupPath + ".displayName must be a string");
+    assert.ok(Array.isArray(group.qualitys) && group.qualitys.length > 0, groupPath + ".qualitys must be a non-empty array");
+    if (group.requestContext !== undefined) {
+      assertStringMap(group.requestContext, groupPath + ".requestContext");
+    }
+    group.qualitys.forEach((quality, qualityIndex) => {
+      assertHostQuality(quality, groupPath + ".qualitys[" + qualityIndex + "]");
+    });
+  });
+}
+
 function camData(overrides = {}) {
   const user = overrides.user || {};
   const cam = overrides.cam || {};
@@ -248,7 +294,7 @@ test("getPlayback prefers signed proxy qualities, dedupes by qn, and defaults to
   assert.equal(groups[0].qualitys[0].url, signedPlaylist(720));
   assert.equal(groups[0].qualitys[0].requestContext.source, "proxy");
   assert.equal(groups[0].qualitys[0].requestContext.tier, "auto");
-  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, 720);
+  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, "720");
   assert.equal(groups[0].qualitys[1].requestContext.tier, "qn:1080");
   assert.equal(groups[0].qualitys[2].title, "720p");
   // cam、清晰度、最高档清单探测各一次；起播不再追加分片测速。
@@ -281,7 +327,7 @@ test("getPlayback keeps 1080p when the prewarm throughput is high", async () => 
 
   const first = await plugin.getPlayback({ roomId: "42" });
   assert.equal(first[0].qualitys[0].url, signedPlaylist(1080));
-  assert.equal(first[0].qualitys[0].requestContext.resolvedQn, 1080);
+  assert.equal(first[0].qualitys[0].requestContext.resolvedQn, "1080");
   assert.equal(Array.from(first[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
 
   const segments = requests.filter((request) => request.url.indexOf(PROXY + "/seg-") === 0);
@@ -324,7 +370,7 @@ test("getPlayback applies a prewarm 720p downgrade before playback starts", asyn
   const first = await plugin.getPlayback({ roomId: "42" });
   assert.equal(first[0].qualitys[0].url, signedPlaylist(720));
   assert.equal(first[0].qualitys[0].requestContext.tier, "auto");
-  assert.equal(first[0].qualitys[0].requestContext.resolvedQn, 720);
+  assert.equal(first[0].qualitys[0].requestContext.resolvedQn, "720");
   // 自动档降为 720p，但已确认可达的 1080p 仍保留给用户手动选择。
   assert.equal(Array.from(first[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
   assert.equal(first[0].qualitys[2].requestContext.tier, "qn:720");
@@ -392,7 +438,7 @@ test("getPlayback applies the lowest tier when the prewarm measurement is poor",
 
   const groups = await plugin.getPlayback({ roomId: "42" });
   assert.equal(groups[0].qualitys[0].url, signedPlaylist(480));
-  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, 480);
+  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, "480");
   assert.equal(Array.from(groups[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
 });
 
@@ -431,7 +477,7 @@ test("getPlayback uses the default tier when prewarm cannot measure throughput",
   // Range 不受支持时测不到吞吐，不能据此误判为慢网；回到无数据的 720p 默认档。
   const groups = await plugin.getPlayback({ roomId: "42" });
   assert.equal(groups[0].qualitys[0].url, signedPlaylist(720));
-  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, 720);
+  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, "720");
 });
 
 test("getPlayback treats a near-timeout prewarm sample as a slow network", async () => {
@@ -453,7 +499,7 @@ test("getPlayback treats a near-timeout prewarm sample as a slow network", async
   const groups = await plugin.getPlayback({ roomId: "42" });
   // 采样接近 1.2 秒超时：即使没拿到字节数也按慢网处理，直接给保守档。
   assert.equal(groups[0].qualitys[0].url, signedPlaylist(480));
-  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, 480);
+  assert.equal(groups[0].qualitys[0].requestContext.resolvedQn, "480");
 });
 
 test("getPlayback skips the segment probe for tiers below 720p", async () => {
@@ -1043,13 +1089,13 @@ test("refreshPlayback keeps the resolved tier of the auto quality", async () => 
 
   const groups = await plugin.getPlayback({ roomId: "42" });
   const auto = groups[0].qualitys[0];
-  assert.equal(auto.requestContext.resolvedQn, 720);
+  assert.equal(auto.requestContext.resolvedQn, "720");
 
   clock.advance(6000);
   const refreshed = await plugin.refreshPlayback({ quality: auto });
   // 自动档刷新仍指向 720p 清单，不会因为重新解析回到默认档或升档。
   assert.equal(refreshed.url, signedPlaylist(720));
-  assert.equal(refreshed.requestContext.resolvedQn, 720);
+  assert.equal(refreshed.requestContext.resolvedQn, "720");
 });
 
 test("getPlayback picks the first successful alternative by TTFB", async () => {
@@ -1255,6 +1301,36 @@ test("getLiveState reuses the cam detail without triggering playback prewarm", a
   assert.equal(state.room.userName, "alice");
   // 状态轮询只取 cam，不额外拉清晰度/清单/分片。
   assert.equal(requests.length, 1);
+});
+
+test("getPlayback output decodes as the host's strict LiveQualityModel", async () => {
+  const qualities = [
+    { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
+    { title: "720p", qn: 720, url: signedPlaylist(720) },
+    { title: "480p", qn: 480, url: signedPlaylist(480) }
+  ];
+  const proxy = load(proxyHandler(qualities));
+  const groups = await proxy.plugin.getPlayback({ roomId: "42" });
+  assertLiveQualityModels(groups);
+
+  const refreshed = await proxy.plugin.refreshPlayback({ quality: groups[0].qualitys[0] });
+  assertHostQuality(refreshed, "refreshed");
+
+  const master = [
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,NAME=\"720p\"",
+    "720.m3u8"
+  ].join("\n");
+  const direct = load((options) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") return httpStatus(500);
+    if (options.url === "https://edge-hls.doppiocdn.org/hls/alice/master/alice_auto.m3u8") {
+      return { status: 200, bodyText: master };
+    }
+    if (options.url.indexOf("https://edge-hls.") === 0) return httpStatus(404);
+    throw new Error("unexpected request: " + options.url);
+  });
+  assertLiveQualityModels(await direct.plugin.getPlayback({ roomId: "42" }));
 });
 
 test("manifest.json exposes the plugin contract used by the host", () => {

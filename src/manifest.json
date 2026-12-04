@@ -1,6 +1,8 @@
 {
   "apiVersion": 1,
   "changelog": [
+    "修复 0.4.8 因 requestContext.resolvedQn 写成数字、宿主按 [String:String] 解码整个 getPlayback 返回值失败的问题；该字段改为字符串，刷新逻辑继续按数字读取。",
+    "新增 LiveQualityModel 宿主契约测试：严格校验 requestContext/headers 为字符串字典、qn 为整数、playbackHints 类型，防止同类回归。",
     "修复播放中途卡顿与音画不同步：自动档改回稳定性优先，没有测速数据时最多给约 720p，不再默认拉最高档。",
     "起播阶段不再启动分片测速：吞吐采样只保留在详情页预热，且开始播放后立即放弃剩余预热请求，避免与播放器首缓冲抢带宽。",
     "测速改为连续采样两个 64KB 分片并取较差值，替代容易高估的 32KB 单次突发采样；常规档安全系数 0.6、最高档 0.5。",
@@ -61,5 +63,5 @@
   ],
   "platformDescription": "浏览公开主播、搜索、查看详情，并尝试 HLS 播放。",
   "pluginId": "community.stripchat",
-  "version": "0.4.8"
+  "version": "0.4.9"
 }

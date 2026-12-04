@@ -1151,11 +1151,12 @@
       headers: headers,
       // refreshPlayback 用稳定标识找回用户原先选择的线路/清晰度；
       // resolvedQn 记录自动档实际落到的分辨率，刷新时据此保持同档，避免中途跳档。
+      // 宿主 requestContext 为 [String:String]，所有值必须是字符串，数字会导致整包解码失败。
       requestContext: {
         roomId: text(roomId),
         source: text(source),
         tier: text(tier),
-        resolvedQn: Number(resolvedQn) || 0
+        resolvedQn: text(Number(resolvedQn) || 0)
       },
       playbackHints: {
         streamFormat: "hlsLive",

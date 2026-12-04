@@ -1,6 +1,6 @@
 {
   "name": "angellive-stripchat-plugin",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "private": true,
   "type": "module",
   "description": "AngelLive Stripchat plugin source, tests, and release packaging",
