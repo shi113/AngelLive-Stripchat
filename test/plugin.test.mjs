@@ -1649,6 +1649,25 @@ test("refreshPlayback bypasses playback and qualities caches to sign a fresh URL
   assert.equal(requests.filter((request) => request.url.indexOf("/qualities?") >= 0).length, 2);
 });
 
+test("room models never fall back to a username for roomId", async () => {
+  const models = [
+    { id: 7, username: "numeric" },
+    { userId: "88", username: "numeric-user-id" },
+    { username: "only-name" }
+  ];
+  const { plugin } = load((options) => {
+    if (options.url.indexOf(API + "/models?") === 0) return ok({ models });
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  const rooms = await plugin.getRooms({ page: 1 });
+
+  assert.equal(rooms[0].roomId, "7");
+  assert.equal(rooms[1].roomId, "88");
+  assert.equal(rooms[2].roomId, "");
+  assert.equal(rooms[2].userId, "only-name");
+});
+
 test("manifest.json exposes the plugin contract used by the host", () => {
   const manifest = JSON.parse(readFileSync(new URL("../src/manifest.json", import.meta.url), "utf8"));
   assert.equal(manifest.apiVersion, 1);
@@ -1658,4 +1677,6 @@ test("manifest.json exposes the plugin contract used by the host", () => {
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
   assert.ok(Array.isArray(manifest.changelog) && manifest.changelog.length > 0);
   assert.ok(manifest.liveTypes.indexOf("stripchat") >= 0);
+  assert.equal(manifest.hostBehavior.favoriteIdentityKey, "roomId");
+  assert.equal(manifest.hostBehavior.supportsLiveEndPolling, true);
 });

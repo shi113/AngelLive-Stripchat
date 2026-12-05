@@ -97,6 +97,11 @@
 
   function cacheKey(v) { return text(v).trim().toLowerCase(); }
 
+  function numericId(value) {
+    var s = text(value).trim();
+    return /^\d+$/.test(s) ? s : "";
+  }
+
   function cloneValue(value) {
     if (value === null || value === undefined) return value;
     try { return JSON.parse(JSON.stringify(value)); }
@@ -488,8 +493,10 @@
       roomCover: cover,
       userHeadImg: avatar || cover,
       liveState: liveState,
-      userId: id,
-      roomId: id || username,
+      userId: id || username,
+      // 宿主的收藏主键默认是 roomId：这里只放数字房间 ID，
+      // 绝不能用用户名兜底，否则同一主播会在不同接口间分裂成两个收藏身份。
+      roomId: numericId(id),
       liveWatchedCount: viewers === null || viewers === undefined ? "" : text(viewers)
     };
   }
@@ -628,8 +635,8 @@
       status: first(user, ["status"], first(cam, ["status"], ""))
     };
     var room = normalizeModel(model);
-    room.userId = text(model.id);
-    room.roomId = text(model.id);
+    room.userId = text(model.id) || text(model.username);
+    room.roomId = numericId(model.id);
     rememberRoomName(room.roomId, room.userName);
     rememberRoomName(room.userName, room.userName);
     rememberRoomId(room.userName, room.roomId);

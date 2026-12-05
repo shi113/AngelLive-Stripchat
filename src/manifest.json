@@ -58,6 +58,10 @@
   ],
   "displayName": "Stripchat",
   "entry": "index.js",
+  "hostBehavior": {
+    "favoriteIdentityKey": "roomId",
+    "supportsLiveEndPolling": true
+  },
   "liveTypes": [
     "stripchat"
   ],
