@@ -1399,6 +1399,95 @@ test("getPlayback output decodes as the host's strict LiveQualityModel", async (
   assertLiveQualityModels(await direct.plugin.getPlayback({ roomId: "42" }));
 });
 
+test("concurrent cam lookups by room id and username share one request", async () => {
+  let camCalls = 0;
+  const { plugin } = load(async (options) => {
+    if (options.url === API + "/users/user-ids/alice") return ok({ userId: 42 });
+    if (options.url === CAM_URL) {
+      camCalls++;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return ok(camData());
+    }
+    if (options.url === PROXY + "/qualities?room=alice") {
+      return ok({ qualitys: [{ title: "720p", qn: 720, url: signedPlaylist(720) }] });
+    }
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: playlistBody() };
+    }
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  const [detail, live] = await Promise.all([
+    plugin.getRoomDetail({ roomId: "42" }),
+    plugin.getLiveState({ userName: "alice" }),
+    plugin.getPlayback({ userName: "alice" })
+  ]);
+
+  assert.equal(detail.roomId, "42");
+  assert.equal(live.room.liveState, "1");
+  assert.equal(camCalls, 1);
+});
+
+test("room caches keep 130 rooms and honor LRU recency", async () => {
+  const initialRooms = Array.from({ length: 130 }, (_, index) => ({
+    id: index + 1,
+    username: "u" + (index + 1),
+    isOnline: true,
+    topic: "Room " + (index + 1)
+  }));
+  let currentRooms = initialRooms;
+  let camMode = "hang";
+  let camResolved = false;
+  let qualitiesSawCamResolved = null;
+  const { plugin, clock } = load((options) => {
+    if (options.url.indexOf(API + "/models?") === 0 ||
+        options.url.indexOf(API + "/v2/models?") === 0) {
+      const offset = Number(new URL(options.url).searchParams.get("offset")) || 0;
+      return ok({ models: currentRooms.slice(offset, offset + 40) });
+    }
+    if (options.url.indexOf(API + "/v2/models/") === 0 && options.url.endsWith("/cam")) {
+      if (camMode === "hang") return new Promise(() => {});
+      return new Promise((resolve) => setTimeout(() => {
+        camResolved = true;
+        resolve(ok(camData()));
+      }, 20));
+    }
+    if (options.url === PROXY + "/qualities?room=u3") {
+      qualitiesSawCamResolved = camResolved;
+      return ok({ qualitys: [{ title: "720p", qn: 720, url: signedPlaylist(720) }] });
+    }
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: playlistBody() };
+    }
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  for (let page = 1; page <= 4; page++) await plugin.getRooms({ page });
+  // 130 个房间 × ID/用户名两个 alias = 260 条，超过 256 条后只淘汰最旧条目。
+
+  // cam 故意挂起：用户名命中后应直接开始清晰度请求，不等 cam。
+  camResolved = false;
+  await plugin.getPlayback({ roomId: "3" });
+  assert.equal(qualitiesSawCamResolved, false);
+
+  // 让播放/清晰度缓存过期，再写入 40 个新房间制造淘汰压力。
+  clock.advance(31000);
+  currentRooms = Array.from({ length: 40 }, (_, index) => ({
+    id: 201 + index,
+    username: "n" + (201 + index),
+    isOnline: true,
+    topic: "New " + (201 + index)
+  }));
+  camMode = "resolve";
+  await plugin.getRooms({ page: 1 });
+
+  // 房间 3 最近被读过，LRU 下应保留；FIFO 会在这轮写入后被淘汰。
+  camResolved = false;
+  qualitiesSawCamResolved = null;
+  await plugin.getPlayback({ roomId: "3" });
+  assert.equal(qualitiesSawCamResolved, false);
+});
+
 test("proxy quality indexes stay stable when reachability changes between parses", async () => {
   const top = signedPlaylist(1080);
   const middle = signedPlaylist(720);

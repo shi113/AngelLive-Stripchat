@@ -33,7 +33,7 @@
   var ROOM_NAME_TTL_MS = 300000;
   var QUALITIES_CACHE_TTL_MS = 15000;
   var MEASUREMENT_CACHE_TTL_MS = 90000;
-  var CACHE_LIMIT = 64;
+  var CACHE_LIMIT = 256;
   var UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
   var HLS_HOSTS = ["doppiocdn.com", "doppiocdn.net", "doppiocdn.org"];
   // 0.3.2: 播放改走作者的解析代理（liveparse.carsonn.works），由代理解密
@@ -42,16 +42,18 @@
   // 同一房间的并发播放请求共享一次取流结果，避免反复请求代理/CDN。
   var playbackInFlight = Object.create(null);
   // 短期结果缓存：重进房间/刷新时直接复用，避免重复走 cam、清晰度和清单探测。
-  var playbackCache = Object.create(null);
-  var camCache = Object.create(null);
-  var roomNameCache = Object.create(null);
-  var roomIdCache = Object.create(null);
-  var qualitiesCache = Object.create(null);
+  // Map 保留插入顺序，读命中移到队尾后由 pruneCache 从队首淘汰，实现真 LRU。
+  var playbackCache = new Map();
+  var camCache = new Map();
+  var roomNameCache = new Map();
+  var roomIdCache = new Map();
+  var qualitiesCache = new Map();
   var qualitiesInFlight = Object.create(null);
-  var measurementCache = Object.create(null);
+  var measurementCache = new Map();
   var measurementTasks = Object.create(null);
-  var qualityMemory = Object.create(null);
+  var qualityMemory = new Map();
   var prewarmInFlight = Object.create(null);
+  var camInFlight = Object.create(null);
   var lastPlaybackRequestAt = 0;
 
   function text(v) {
@@ -102,23 +104,31 @@
   }
 
   function pruneCache(map) {
-    var keys = Object.keys(map);
-    if (keys.length <= CACHE_LIMIT) return;
+    if (map.size <= CACHE_LIMIT) return;
     var now = Date.now();
+    var keys = Array.from(map.keys());
     for (var i = 0; i < keys.length; i++) {
-      if (map[keys[i]] && map[keys[i]].expiresAt <= now) delete map[keys[i]];
+      var entry = map.get(keys[i]);
+      if (entry && entry.expiresAt <= now) map.delete(keys[i]);
     }
-    keys = Object.keys(map);
-    while (keys.length > CACHE_LIMIT) delete map[keys.shift()];
+    // Map 的键顺序是插入顺序：队首就是最久未使用的条目。
+    while (map.size > CACHE_LIMIT) {
+      var oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
   }
 
   function readCache(map, key) {
-    var entry = map[cacheKey(key)];
+    var normalized = cacheKey(key);
+    var entry = map.get(normalized);
     if (!entry) return null;
     if (entry.expiresAt <= Date.now()) {
-      delete map[cacheKey(key)];
+      map.delete(normalized);
       return null;
     }
+    // 读命中移到队尾，避免常用的房间被新条目挤出缓存。
+    map.delete(normalized);
+    map.set(normalized, entry);
     return entry.value;
   }
 
@@ -126,7 +136,8 @@
     var normalized = cacheKey(key);
     if (!normalized) return;
     var now = Date.now();
-    map[normalized] = { value: value, createdAt: now, expiresAt: now + ttlMs };
+    map.delete(normalized);
+    map.set(normalized, { value: value, createdAt: now, expiresAt: now + ttlMs });
     pruneCache(map);
   }
 
@@ -167,19 +178,25 @@
   }
 
   function readPlaybackCache(key) {
-    var entry = playbackCache[cacheKey(key)];
+    var normalized = cacheKey(key);
+    var entry = playbackCache.get(normalized);
     if (!entry) return null;
     if (entry.expiresAt <= Date.now()) {
-      delete playbackCache[cacheKey(key)];
+      playbackCache.delete(normalized);
       return null;
     }
     var groups = entry.value || [];
     for (var i = 0; i < groups.length; i++) {
       var list = groups[i] && groups[i].qualitys || [];
       for (var j = 0; j < list.length; j++) {
-        if (!isUsablePlaybackUrl(list[j].url)) return null;
+        if (!isUsablePlaybackUrl(list[j].url)) {
+          playbackCache.delete(normalized);
+          return null;
+        }
       }
     }
+    playbackCache.delete(normalized);
+    playbackCache.set(normalized, entry);
     return { groups: cloneValue(groups), createdAt: entry.createdAt };
   }
 
@@ -191,7 +208,8 @@
     var normalized = cacheKey(key);
     if (!normalized) return;
     var now = Date.now();
-    playbackCache[normalized] = { value: value, createdAt: now, expiresAt: now + ttl };
+    playbackCache.delete(normalized);
+    playbackCache.set(normalized, { value: value, createdAt: now, expiresAt: now + ttl });
     pruneCache(playbackCache);
   }
 
@@ -367,8 +385,6 @@
         url: url,
         method: "GET",
         timeoutMs: requestTimeout,
-        successCacheTTLms: 10000,
-        failureCacheTTLms: 2000,
         headers: {
           "Accept": "application/json, text/plain, */*",
           "Referer": REFERER,
@@ -514,6 +530,15 @@
     return s;
   }
 
+  async function fetchCamRemote(id, fetchDeadline) {
+    var data = await requestJSON(
+      API + "/v2/models/" + queryEncode(id) + "/cam",
+      boundedTimeout(15000, fetchDeadline),
+      "cam"
+    );
+    return { id: id, data: data };
+  }
+
   async function fetchCam(idOrName, deadline, timeoutCap) {
     var key = cacheKey(idOrName);
     var cached = readCache(camCache, key);
@@ -524,15 +549,22 @@
       fetchDeadline = deadline ? Math.min(deadline, capDeadline) : capDeadline;
     }
     var id = text(cachedRoomId(idOrName)).trim() || await resolveUserId(idOrName, fetchDeadline);
-    var data = await requestJSON(
-      API + "/v2/models/" + queryEncode(id) + "/cam",
-      boundedTimeout(15000, fetchDeadline),
-      "cam"
-    );
-    var result = { id: id, data: data };
-    writeCache(camCache, key, cloneValue(result), CAM_CACHE_TTL_MS);
-    writeCache(camCache, id, cloneValue(result), CAM_CACHE_TTL_MS);
-    return result;
+    var idKey = cacheKey(id);
+    // 用户名与数字 ID 指向同一房间时复用同一份 cam 缓存与并发任务，
+    // 避免 getRoomDetail/getLiveState/getPlayback 用不同标识各打一次 cam API。
+    var byId = readCache(camCache, idKey);
+    if (byId) return cloneValue(byId);
+    if (camInFlight[idKey]) return cloneValue(await camInFlight[idKey]);
+    var task = fetchCamRemote(id, fetchDeadline);
+    camInFlight[idKey] = task;
+    try {
+      var result = await task;
+      writeCache(camCache, key, cloneValue(result), CAM_CACHE_TTL_MS);
+      writeCache(camCache, id, cloneValue(result), CAM_CACHE_TTL_MS);
+      return cloneValue(result);
+    } finally {
+      if (camInFlight[idKey] === task) delete camInFlight[idKey];
+    }
   }
 
   function extractUser(camData) {
@@ -1079,8 +1111,6 @@
       method: "GET",
       // 签名清单有有效期，不能长时间复用 Host 缓存中的旧响应。
       timeoutMs: requestTimeout,
-      successCacheTTLms: 0,
-      failureCacheTTLms: 500,
       headers: {
         "Accept": "application/json, text/plain, */*",
         "Referer": "https://stripchat.com/" + encodeURIComponent(text(username)),
