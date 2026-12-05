@@ -569,7 +569,7 @@ test("getPlayback reuses the short-lived result and returns a defensive copy", a
   assert.equal(byName[0].qualitys[0].url, first[0].qualitys[0].url);
 });
 
-test("refreshPlayback returns the cached address without network inside the fast window", async () => {
+test("refreshPlayback probes the current address before reusing it inside the fast window", async () => {
   const qualities = [
     { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
     { title: "720p", qn: 720, url: signedPlaylist(720) }
@@ -586,7 +586,9 @@ test("refreshPlayback returns the cached address without network inside the fast
 
   assert.equal(refreshed.qn, 720);
   assert.equal(refreshed.url, selected.url);
-  assert.equal(requests.length, requestCount);
+  // 快窗口不再只校验签名：先确认当前清单仍然可达，可达才原样返回。
+  assert.equal(requests.length, requestCount + 1);
+  assert.equal(requests[requests.length - 1].url, selected.url);
 });
 
 test("getPlayback starts qualities from the cached room name before cam finishes", async () => {
@@ -777,7 +779,10 @@ test("getPlayback skips an unreachable top proxy tier and picks the next reachab
 
   assert.equal(groups[0].cdn, "proxy");
   assert.equal(groups[0].qualitys[0].url, middle);
-  assert.equal(Array.from(groups[0].qualitys, (q) => q.qn).join(","), "10000,720,480");
+  // 档位索引固定：即使 1080p 本次不可达，它仍留在 index 1，恢复时不会跳到 720p。
+  assert.equal(Array.from(groups[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
+  assert.equal(groups[0].qualitys[1].url, top);
+  assert.equal(groups[0].qualitys[2].url, middle);
   const topProbe = requests.find((request) => request.url === top);
   assert.ok(topProbe);
   assert.equal(topProbe.timeoutMs, 2500);
@@ -1392,6 +1397,167 @@ test("getPlayback output decodes as the host's strict LiveQualityModel", async (
     throw new Error("unexpected request: " + options.url);
   });
   assertLiveQualityModels(await direct.plugin.getPlayback({ roomId: "42" }));
+});
+
+test("proxy quality indexes stay stable when reachability changes between parses", async () => {
+  const top = signedPlaylist(1080);
+  const middle = signedPlaylist(720);
+  const low = signedPlaylist(480);
+  let topReachable = false;
+  const { plugin, clock } = load((options) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") {
+      return ok({
+        qualitys: [
+          { title: "1080p", qn: 1080, url: top },
+          { title: "720p", qn: 720, url: middle },
+          { title: "480p", qn: 480, url: low }
+        ]
+      });
+    }
+    if (options.url === top) {
+      return topReachable ? { status: 200, bodyText: playlistBody() } : httpStatus(503);
+    }
+    if (options.url === middle || options.url === low) {
+      return { status: 200, bodyText: playlistBody() };
+    }
+    if (options.url.indexOf("https://edge-hls.") === 0) return httpStatus(404);
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  const first = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(Array.from(first[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
+  assert.equal(first[0].qualitys[0].url, middle);
+
+  // 播放缓存过期后重新解析，且最高档这次可达；档位 index 与 qn 的映射必须不变。
+  clock.advance(21000);
+  topReachable = true;
+  const second = await plugin.getPlayback({ roomId: "42" });
+  assert.equal(Array.from(second[0].qualitys, (q) => q.qn).join(","), "10000,1080,720,480");
+  assert.equal(second[0].qualitys[1].url, top);
+  assert.equal(second[0].qualitys[2].url, middle);
+  assert.equal(second[0].qualitys[3].url, low);
+});
+
+test("proxy playback includes a verified direct group as the second CDN", async () => {
+  const top = signedPlaylist(1080);
+  const middle = signedPlaylist(720);
+  const low = signedPlaylist(480);
+  const masterUrl = "https://edge-hls.doppiocdn.org/hls/alice/master/alice_auto.m3u8";
+  const master = [
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,NAME=\"720p\"",
+    "720.m3u8"
+  ].join("\n");
+  const { plugin, requests } = load(async (options) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") {
+      return ok({
+        qualitys: [
+          { title: "1080p", qn: 1080, url: top },
+          { title: "720p", qn: 720, url: middle },
+          { title: "480p", qn: 480, url: low }
+        ]
+      });
+    }
+    if (options.url === top) return httpStatus(503);
+    if (options.url === middle || options.url === low) {
+      // 让直连并行探测先完成，验证代理成功时也能带上已验证的第二 CDN。
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return { status: 200, bodyText: playlistBody() };
+    }
+    if (options.url === masterUrl) return { status: 200, bodyText: master };
+    if (options.url.indexOf("https://edge-hls.") === 0) return httpStatus(404);
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  const groups = await plugin.getPlayback({ roomId: "42" });
+
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].cdn, "proxy");
+  assert.equal(groups[0].qualitys[0].url, middle);
+  assert.equal(groups[1].cdn, "doppiocdn");
+  assert.equal(groups[1].qualitys.length, 1);
+  assert.equal(groups[1].qualitys[0].qn, 10000);
+  assert.equal(groups[1].qualitys[0].url, masterUrl);
+  assert.equal(groups[1].qualitys[0].requestContext.source, "direct");
+  assert.equal(groups[1].qualitys[0].playbackHints.selectionBehavior, undefined);
+  assert.equal(requests.filter((request) => request.url.indexOf("https://edge-hls.") === 0).length, 6);
+});
+
+test("refreshPlayback never returns the failed URL from the cache window", async () => {
+  const qualities = [
+    { title: "1080p", qn: 1080, url: signedPlaylist(1080) },
+    { title: "720p", qn: 720, url: signedPlaylist(720) },
+    { title: "480p", qn: 480, url: signedPlaylist(480) }
+  ];
+  const failed = signedPlaylist(720);
+  let failPreferred = false;
+  const { plugin, requests } = load((options) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") return ok({ qualitys: qualities });
+    if (options.url === failed && failPreferred) return httpStatus(503);
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: playlistBody() };
+    }
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  const groups = await plugin.getPlayback({ roomId: "42" });
+  const selected = groups[0].qualitys.find((q) => q.qn === 720);
+  assert.ok(selected);
+  const qualityRequests = requests.filter((request) => request.url.indexOf("/qualities?") >= 0).length;
+
+  // 刚失败 1 秒：签名仍在 5 秒快窗口内，但缓存候选必须排除刚失败的地址。
+  failPreferred = true;
+  const refreshed = await plugin.refreshPlayback({ quality: selected });
+
+  assert.equal(refreshed.url, signedPlaylist(480));
+  assert.notEqual(refreshed.url, failed);
+  assert.equal(requests.filter((request) => request.url.indexOf("/qualities?") >= 0).length, qualityRequests);
+});
+
+test("refreshPlayback bypasses playback and qualities caches to sign a fresh URL", async () => {
+  const oldUrls = [signedPlaylist(1080), signedPlaylist(720), signedPlaylist(480)];
+  const newUrls = [1080, 720, 480].map((qn) =>
+    PROXY + "/playlist?room=alice&qn=" + qn + "&exp=" + futureExp() + "&sig=v2-" + qn
+  );
+  let phase = 1;
+  const { plugin, clock, requests } = load((options) => {
+    if (options.url === CAM_URL) return ok(camData());
+    if (options.url === PROXY + "/qualities?room=alice") {
+      const urls = phase === 1 ? oldUrls : newUrls;
+      return ok({
+        qualitys: [1080, 720, 480].map((qn, index) => ({
+          title: qn + "p",
+          qn: qn,
+          url: urls[index]
+        }))
+      });
+    }
+    if (phase === 2 && oldUrls.indexOf(options.url) >= 0) return httpStatus(503);
+    if (options.url.indexOf(PROXY + "/playlist?") === 0) {
+      return { status: 200, bodyText: playlistBody() };
+    }
+    if (options.url.indexOf("https://edge-hls.") === 0) return httpStatus(404);
+    throw new Error("unexpected request: " + options.url);
+  });
+
+  const groups = await plugin.getPlayback({ roomId: "42" });
+  const selected = groups[0].qualitys.find((q) => q.qn === 720);
+  assert.equal(selected.url, oldUrls[1]);
+
+  // 播放缓存 20 秒、清晰度缓存 15 秒都过期后刷新：必须重新取签名，
+  // 且返回同一档位的新地址，而不是旧地址或降到更低档。
+  phase = 2;
+  clock.advance(21000);
+  const refreshed = await plugin.refreshPlayback({ quality: selected });
+
+  assert.equal(refreshed.qn, 720);
+  assert.equal(refreshed.url, newUrls[1]);
+  assert.notEqual(refreshed.url, oldUrls[1]);
+  assert.equal(refreshed.requestContext.tier, "qn:720");
+  assert.equal(requests.filter((request) => request.url.indexOf("/qualities?") >= 0).length, 2);
 });
 
 test("manifest.json exposes the plugin contract used by the host", () => {
