@@ -1,4 +1,14 @@
-# Stripchat Angel Live Plugin 0.4.9
+# Stripchat Angel Live Plugin 1.0.0
+
+## 1.0.0 宿主契约、缓存与发布门禁
+
+- 统一错误模型：插件抛出的错误都带 `AUTH_REQUIRED`/`NOT_FOUND`/`RATE_LIMITED`/`NETWORK`/`TIMEOUT`/`PARSE`/`INVALID_RESPONSE`/`INVALID_ARGS`/`UPSTREAM`/`BLOCKED` 之一，并通过 `context` 附带 `stage`、`httpStatus` 等诊断字段。
+- 恢复契约：`getPlayback` 返回固定档位索引，自动档声明 `playbackHints.selectionBehavior = "refreshOnSelect"`；宿主切档/恢复时按旧索引重选，`refreshPlayback` 先探测当前地址，再排除刚失败的地址，代理失败时带出已验证的第二 CDN 组。
+- 缓存/并发边界：房间与播放缓存改为 LRU（256 条，约 130 个双 alias 房间）；同一 cam 房间的并发请求合并为一次；签名清单继续不缓存；移除宿主不生效的 `successCacheTTLms`/`failureCacheTTLms` 字段。
+- 宿主元数据：`manifest.hostBehavior.favoriteIdentityKey = "roomId"`，收藏身份不再回落到用户名；`roomId` 只写数字 ID。
+- 发布/测试门禁：`CHANGELOG.md` 是版本说明唯一来源；构建校验 manifest/package/plugins.json 版本、图标资源、zip 内容与 sha256；固定 mtime 与 `zip -X -D` 保证重复构建 sha256 一致；CI 覆盖 Node 18/20/22。
+
+## 功能概览
 
 - 主播列表、搜索、详情、直播状态与 HLS 播放。
 - 修复 0.4.8 的宿主解码失败：`requestContext` 是 `[String:String]`，`resolvedQn` 改为字符串；`getPlayback` 返回的所有质量项现在通过宿主契约校验。
